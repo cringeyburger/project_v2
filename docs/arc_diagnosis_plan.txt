@@ -1,0 +1,2796 @@
+ARC DIAGNOSIS PLAN
+==================
+Goal: Find where TRM fails on ARC and why, so we can design a better architecture.
+Bigger goal: Build a general-purpose reasoner (precursor to AGI-like capability) that
+gets mindblowing results on ARC-AGI-1 and beyond. New architecture, new methods,
+new techniques — provided something new is actually needed to break the ceiling.
+
+===============================
+TRM ARCHITECTURE — EXACT (from code, 2026-03-22)
+===============================
+
+Source: models/recursive_reasoning/trm.py, models/losses.py
+
+--- WHAT THE MODEL SEES (CRITICAL — not obvious from paper) ---
+
+Each batch element is ONE (input_grid, output_grid) pair. NOT a sequence of demo pairs.
+
+  inputs.npy[i]  = one 30x30 = 900-token input grid (a single ARC grid, 0-padded)
+  labels.npy[i]  = one 30x30 = 900-token output grid (what the model must predict)
+
+For a puzzle with 3 demo pairs + 1 test pair, there are 4 separate rows in the dataset.
+The model never sees multiple demo pairs concatenated in one sequence. Demo pairs
+and test pairs are all separate examples — same puzzle identifier, different grids.
+
+The PUZZLE EMBEDDING is the only signal connecting them. It is the "rule storage."
+
+--- SEQUENCE STRUCTURE ---
+
+After embedding, the full sequence is:
+  [puzzle_emb_tokens(16) | grid_tokens(900)] = 916 total tokens
+
+  - puzzle_emb_tokens: 16 learned tokens from the sparse embedding lookup table.
+    Each augmented version of each puzzle has its own embedding vector
+    (puzzle_emb_ndim dims → reshaped to 16 × hidden_size).
+  - grid_tokens: the 900-token input grid (30x30 flattened, colors +2 shifted, 0=pad, 1=EOS)
+  - Attention is BIDIRECTIONAL (causal=False) over ALL 916 positions.
+    Puzzle emb tokens and grid tokens attend to each other freely.
+  - Position encoding: RoPE over the full 916-token sequence.
+
+--- LATENT STATE ---
+
+  z_H : (B, 916, D) — "high-level" / slow state. Never directly receives input.
+  z_L : (B, 916, D) — "low-level" / fast state. Directly receives input at every step.
+
+Both are full-sequence tensors — a hidden vector at EVERY position (not just one global vec).
+Both initialized from learned scalar buffers H_init, L_init (broadcast to all positions).
+
+--- FORWARD PASS PER ACT STEP ---
+
+Config used: H_cycles=3, L_cycles=6, L_layers=2
+
+# H_cycles-1 (=2) WITHOUT gradient (gradient truncation for memory efficiency):
+for H_step in range(2):
+    for L_step in range(6):
+        z_L = L_level(z_L, z_H + input_embeddings)   # z_L = fast update
+    z_H = L_level(z_H, z_L)                           # z_H = slow integration
+
+# 1 H_cycle WITH gradient:
+for L_step in range(6):
+    z_L = L_level(z_L, z_H + input_embeddings)
+z_H = L_level(z_H, z_L)
+
+Where L_level(hidden, injection):
+    hidden = hidden + injection        # inject input into hidden state
+    for each of L_layers (=2) blocks:
+        hidden = TransformerBlock(hidden)   # self-attn + MLP, no causal mask
+    return hidden
+
+So one ACT step = H_cycles × L_cycles × L_layers = 3 × 6 × 2 = 36 transformer layer passes.
+With halt_max_steps=16: max = 16 × 36 = 576 transformer layer passes per inference.
+
+--- INFORMATION FLOW ---
+
+  Input injection: ONLY into z_L (via z_H + input_embeddings).
+  z_H receives:    ONLY from z_L (no direct input signal).
+  z_L is: fast scratchpad — continuously refreshed by current z_H + input at each L step.
+  z_H is: slow memory — integrates z_L's conclusion without seeing input directly.
+
+  The answer is read from z_H: lm_head(z_H)[:, 16:]  (strips puzzle emb positions)
+  The halt signal is read from z_H[:, 0]:  q_head(z_H[:, 0])  (FIRST puzzle emb position)
+
+--- ACT OUTER LOOP ---
+
+Each call to model.forward(carry, batch) is ONE ACT step.
+  carry = (z_H, z_L, steps, halted)
+
+  If halted last step: reset z_H → H_init, z_L → L_init, steps → 0. Fresh start.
+  Otherwise: continue from previous z_H, z_L.
+
+  At training: halt when (q_halt_logit > 0) OR (steps >= 16). Plus exploration noise.
+  At eval:     ALWAYS run all 16 steps. Halt only at step 16. (hardcoded for batch consistency)
+
+--- LOSS FUNCTION ---
+
+  Total loss = lm_loss + 0.5 * q_halt_loss
+
+  lm_loss:      stablemax_cross_entropy(logits, labels) — custom stable softmax variant
+                Only computed at non-ignored positions (labels != -100).
+                Per-sequence: sum over supervised positions, divided by count.
+
+  q_halt_loss:  binary_cross_entropy(q_halt_logit, seq_is_correct)
+                q_halt is trained to predict: "is this sequence fully correct right now?"
+                So the model should learn to halt when it has the right answer.
+
+  q_halt_accuracy: what % of the time q_halt correctly predicts correctness.
+
+--- PUZZLE EMBEDDINGS ---
+
+  puzzle_emb_lr = 1e-2  (100× the main lr of 1e-4)
+  puzzle_emb_weight_decay = 0.1
+  Zero-initialized (init_std=0) — start at neutral, learn fast.
+
+  Each augmented version has its own embedding (35k embeddings for arc40-1000aug).
+  The embedding encodes the transformation rule for that specific augmented version.
+  High lr means embeddings train fast and essentially memorize the task.
+
+--- KEY IMPLICATIONS ---
+
+  1. TRM is NOT doing in-context few-shot learning. There are no demo pairs in the
+     input sequence. The puzzle embedding is the "few-shot context" — it's baked in
+     at training time, not computed from demos at inference time.
+
+  2. At eval time, the embedding is FROZEN. The model applies a fixed rule (from
+     embedding) to a new input grid. Generalization comes from the weights learning
+     general transformation primitives.
+
+  3. The "pure autocomplete" claim is technically true: the model predicts an output
+     grid from an input grid + puzzle embedding. But the rule learning happens via
+     the embedding at training time, not via attention over demos at inference time.
+
+  4. For truly new puzzles: the embedding must be trained first. Zero-shot to new
+     puzzles is impossible with this architecture.
+
+  5. The q_halt signal is trained to fire when the model is correct. At eval, since
+     we always run 16 steps, the model runs PAST the point where q_halt would fire.
+     This is the root cause of the dynamics instability we observe.
+
+  6. The halt signal reads from z_H[:,0] — the FIRST puzzle embedding position.
+     This is a global "confidence" signal for the whole sequence, not per-position.
+
+===============================
+REVISED FAILURE MODE ANALYSIS (2026-03-22)
+===============================
+
+Given the correct understanding of TRM's architecture, the failure modes are:
+
+FAILURE MODE 1 — EMBEDDING CAPACITY / RULE ENCODING
+  The puzzle embedding must compress the entire transformation rule into a fixed
+  vector (puzzle_emb_ndim dims, reshaped into 16 tokens × hidden_size).
+  For simple rules (flip, filter, scale), this is easy. For complex rules
+  (fractal tiling, color lookup tables), the embedding may not compress well,
+  OR the weights may not know how to decode what the embedding encodes.
+  Evidence: 0d3d703e (color mapping) — even at 60% token acc, stuck. The embedding
+  can't encode "apply this specific color lookup table."
+  Evidence: 007bbfb7 (fractal tiling) — gets to 98.99% token at step 2, then backs
+  off. Gets close but the embedding can't fully encode the recursive tiling rule.
+
+FAILURE MODE 2 — WEIGHT GENERALIZATION (rule application to unseen inputs)
+  Even if the embedding encodes the rule perfectly, the weights must apply it
+  to the test input grid, which was never seen during training. Only the demo
+  input grids were trained on. The weights learn general transformation primitives,
+  but if the test input has a different spatial structure, they may fail.
+  This is separate from embedding capacity — it's about the weights' ability
+  to execute the rule on new spatial configurations.
+  Currently hard to distinguish from failure mode 1 without further experiments.
+
+FAILURE MODE 3 — DYNAMICS INSTABILITY (recurrence overshoots)
+  The recurrence z_L → z_H → z_L loop has no convergence guarantee.
+  When z_H reaches a correct answer, subsequent ACT steps keep updating it via
+  z_L. If z_L computes small perturbations that accumulate, z_H drifts away.
+  At eval, all 16 steps run regardless of q_halt. So the model runs past its
+  own confidence peak.
+  Evidence: 62c24649 — correct at steps 1-3, then 1-2 tokens corrupt at step 4,
+  stays wrong. This is dynamics instability with a very specific failure signature.
+  Evidence: base mode peaks at step 4, aug mode peaks at step 1. Both degrade.
+  NOTE: This is STRUCTURAL to TRM — not a training scale issue. The fully trained
+  45% TRM on the full benchmark almost certainly shows the same pattern.
+
+FAILURE MODE 4 — EMBEDDING MEMORIZATION vs WEIGHT GENERALIZATION IMBALANCE
+  Because puzzle_emb_lr is 100× the main lr, embeddings train much faster than
+  weights. The embedding essentially memorizes the answer for each augmented version.
+  Evidence: aug mode peaks at step 1 (embedding has answer ready, recurrence corrupts).
+  The weights may not be learning deep enough general rules — the embedding shortcuts it.
+  This is a training dynamics problem: fast embedding lr starves the weights of
+  learning signal, especially for complex rules that CAN'T be memorized by embedding.
+
+CORE INSIGHT:
+  TRM is fundamentally doing: embedding-based rule memorization + weight-based
+  spatial application. It is NOT doing in-context few-shot rule induction.
+  The ceiling on this approach:
+  - Complex rules can't be compressed into a fixed embedding vector
+  - New puzzles (at competition time) need their embeddings trained first
+  - The system cannot generalize to rule TYPES it hasn't seen during training
+  The 45% on ARC-AGI-1 is almost entirely the embedding doing the work, with the
+  weights providing spatial generalization for simple rules. It is NOT emergent
+  reasoning from context.
+
+===============================
+CURRENT STATE (as of 2026-03-19)
+===============================
+
+- TRM baseline (paper): 45% exact on ARC-AGI-1, 7M params, 3 days on 4xH100
+- We cannot reproduce 45% on a single 5090 in reasonable time
+- Instead: training on a 40-puzzle subset (arc40-1000aug) intensively (~30k epochs, ~4 hours)
+- COMPLETED RUN: 98.93% token accuracy, 90% exact accuracy on eval test inputs
+- This is our working baseline for all diagnostic experiments
+
+Dataset: data/arc40-1000aug
+  - 40 training puzzles selected from ARC-AGI-1 training set (seed=42, first 40 after shuffle)
+  - 1000 augments per puzzle (color permutation + dihedral transforms)
+  - Training split: 40 groups, demo pairs only
+  - Test split: 40 test inputs (held-out, the actual ARC challenge)
+  - Puzzle identifiers: ~35k (each augment gets its own embedding)
+
+Training script: run_arc40_intensive.sh (30,000 epochs, ~4 hours on single 5090)
+Logs: logs/Arc40-1000aug-ACT-torch/arc40_intensive_20260318_192812/
+Checkpoints: checkpoints/Arc40-1000aug-ACT-torch/arc40_intensive_20260318_192812/
+
+KEY FINDINGS FROM TRAINING RUN:
+
+  1. TRAINING CURVE: Sharp phase transition at epoch ~11k
+     - Epochs 0–2k: 0% exact (model not yet generalizing)
+     - Epochs 2k–11k: 0-16% exact, slow noisy improvement
+     - Jump at epoch 11k: 16% → 45% (sudden phase transition)
+     - Epochs 11k–30k: steady climb to 90%, with oscillation
+
+  2. HALT_STEPS ALWAYS = 16
+     - Hardcoded by design at eval time (line 387 in trm.py: halting only fires
+       during training, not eval — "to guarantee same halting steps inside a batch")
+     - NOT a q_head failure — the ACT mechanism simply doesn't run at eval
+
+  3. LATE-STAGE OSCILLATION IN TRAINING EVAL
+     - Even at high accuracy, exact swings: 0.82 → 0.75 → 0.62 → 0.82
+     - This was eval noise: max_batches=5 = 320 examples, first batches dominated
+       by one well-solved puzzle group. NOT genuine dynamics instability at
+       checkpoint level (see Experiment 2 results below).
+
+  4. "90% EXACT" WAS MISLEADING EVAL NOISE
+     - max_batches=5 happened to land on augments of f2829549 (80% solve rate)
+     - Real full-set accuracy on augmented test inputs: ~10-12% (see Exp 2 below)
+
+================================
+EXPERIMENT 1+2 RESULTS: ACT STEP CURVE
+================================
+Status: COMPLETED
+Script: analysis/arc_step_curve.py
+Output: analysis/results/arc_step_curve/ (step_curve_*.png, per_puzzle_*/, results.json)
+
+--- Base mode (un-augmented, 1 per puzzle, 40 total) ---
+  Step 1:  exact=10.0%,  token=72.7%
+  Step 4:  exact=17.5%  ← PEAK
+  Step 16: exact=12.5%,  token=76.0%
+  Puzzles solved at final step: 5/40
+    ✓ 4258a5f9, 49d1d64f, 8be77c9e, aabf363d, f2829549
+
+--- Aug mode (10 augments per puzzle, 400 total) ---
+  Step 1:  exact=12.5%  ← PEAK
+  Step 16: exact=10.5%,  token=72.3%
+  Puzzles reliably solved (>50% rate): 4/40
+    ✓ 3618c87e (7/10), 49d1d64f (8/10), aabf363d (8/10), f2829549 (8/10)
+
+FINDING 1: DYNAMICS INSTABILITY IS REAL BUT NOT THE MAIN PROBLEM
+  - Both modes show accuracy peaking early then degrading (confirmed instability)
+  - Aug mode: peak step 1 → model gets answer immediately, recurrence then corrupts
+  - Base mode: peak step 4 → poorly trained embedding, recurrence briefly compensates
+  - Per-puzzle: 62c24649 goes 5/10 at step 1 → 2/10 at step 16 (clear degradation)
+  - Aggregate drop is modest (~2%), not catastrophic
+
+FINDING 2: 75% OF PUZZLES COMPLETELY UNSOLVED (THE MAIN PROBLEM)
+  - 30/40 puzzles are at 0% even at their best step, with 10 augments each
+  - TRM is not learning the rule at all for most puzzle types
+  - Not a fine-grained accuracy problem — most puzzles never crack
+
+FINDING 3: PUZZLE EMBEDDING DOES HEAVY LIFTING
+  - Well-trained embeddings (aug mode): model gets answer at step 1, recurrence corrupts
+  - Poorly trained embeddings (base mode): model needs recurrent steps to compensate
+  - Implication: for solved puzzles, the answer may be encoded IN the embedding, not
+    the weights — the recurrent dynamics are not doing the core reasoning work
+
+================================
+PER-PUZZLE ANALYSIS: WHAT THE SOLVED PUZZLES HAVE IN COMMON
+================================
+(Completed 2026-03-22, from per_puzzle_base/ and per_puzzle_aug/ logs + ARC challenge JSON)
+
+--- SOLVED PUZZLES (base: 5/40 solved, aug: 4/40 reliably >50%) ---
+
+f2829549  | tokens=19 | Rule: boolean AND of two half-grids (divided by a column of 1s,
+           |            left side has 7s, right side has 5s, output marks overlap with color 3)
+           | Base: exact=1.0 from step 1 through step 16. Rock solid, zero degradation.
+           | Aug: 8/10 at step 1, stable. 5 demo pairs, small output (4x3).
+
+49d1d64f  | tokens=29 | Rule: spatial upscaling + border addition (small input grows into
+           |            larger grid with border pattern)
+           | Base: exact=1.0 from step 1 through step 16. Rock solid.
+           | Aug: 8/10 at step 1, stable. 3 demos, output 4x5.
+
+aabf363d  | tokens=63 | Rule: color filtering — remove one "filler" color, replace with 0,
+           |            keep only the meaningful color on black background
+           | Base: exact=1.0 from step 1 through step 16. Rock solid.
+           | Aug: 8/10 at step 1, 9/10 at peak (step 1). 2 demos, 7x7.
+
+8be77c9e  | tokens=27 | Rule: geometric transform — 3x3 binary input → 6x3 output (vertical
+           |            flip + concatenation). Binary (0/1) only.
+           | Base: step 1 is 92.6% token (1 token wrong), step 2 → exact=1.0, stays exact
+           |        all 16 steps. Needs exactly 1 recurrent step, then holds perfectly.
+           | Aug: 5/10 stable. 3 demos.
+
+4258a5f9  | tokens=99 | Rule: local neighborhood detection — add color 1 as a "ring" around
+           |            each cluster of color 5 in a 9x9 binary grid. Largest solved puzzle.
+           | Base: step 1=97.98% token (2 wrong), step 4 → exact=1.0, stays exact all 16 steps.
+           |        Only puzzle needing multiple steps that then stabilizes.
+           | Aug: only 1/10 — catastrophic collapse at step 16 (floods output with color 8).
+           |      Augmented color scheme breaks the neighborhood rule entirely.
+
+WHAT SOLVED PUZZLES SHARE:
+  1. Rules are LOCAL and DETERMINISTIC — each output cell depends on nearby input cells.
+     No global lookup tables, no long-range dependencies, no recursion.
+  2. Output structure directly derived from input structure — shape doesn't change
+     dramatically, or when it does (49d1d64f), it's a simple scaling rule.
+  3. Low color diversity in output — 2-3 colors max.
+  4. The model is not "reasoning" per se — embeddings encode the answer directly,
+     recurrence at best refines it, at worst corrupts it.
+
+--- INTERESTING PARTIAL FAILURES ---
+
+62c24649  | tokens=48 | Rule: 4-fold mirror symmetry (3x3 → 6x6 by tiling 4 reflections)
+           | Aug: Steps 1-3 → exact=1.0 (token=1.0). Step 4: token drops to 93.75%,
+           |      exact=0. The recurrence changes 1 token (e.g. a 9→7 inside the grid).
+           |      Stays wrong through step 16. Clearest dynamics instability case.
+           | Note: this rule is NOT harder than 8be77c9e (flip+concat) which is stable.
+           |       The 4-fold reflection may require maintaining 4 internal "copies"
+           |       simultaneously, making small perturbations more likely.
+
+007bbfb7  | tokens=99 | Rule: FRACTAL TILING — 3x3 input determines a 9x9 output where each
+           |            cell in 3x3 decides whether to tile the 3x3 pattern at that 3x3-block
+           |            position. Non-zero cell → place copy, zero cell → leave blank.
+           | Base: step 1=94.95% token (5 wrong), step 2 CLIMBS to 98.99% (1 token wrong!),
+           |       then steps 3-16 settle at 96.97% (3 wrong). Never cracks. The model finds
+           |       a near-perfect answer at step 2 then *backs away* from it.
+           | Aug: 0/10 at every step.
+           | This requires global/recursive reasoning: output at [i*3+a][j*3+b] depends on
+           | both input[i][j] AND input[a][b] simultaneously.
+
+0d3d703e  | tokens=15 | Rule: COLOR PERMUTATION MAPPING — same spatial structure, every cell
+           |            changes color through a hidden fixed lookup table (1↔5, 2↔6, 3↔4, 8↔9).
+           |            The structure is trivially simple (same value repeated 9 times per col),
+           |            but the mapping must be deduced from 4 demo pairs.
+           | Base: token=60% at every step (getting ~1 column right, rest wrong). Steps 7-9
+           |       even drop to 53.3%. Zero exact at any step.
+           | Aug: 1/10 barely, at step 3 only.
+           | Deep INDUCTION FAILURE — model cannot extract the color mapping from demos.
+           | Even on a 3x3 output where every row is identical, it can't generalize.
+
+--- WHAT UNSOLVED PUZZLES REQUIRE THAT SOLVED ONES DON'T ---
+
+  - Global/recursive reasoning (007bbfb7): output depends on two non-adjacent input cells
+  - Hidden lookup tables (0d3d703e): no spatial logic, pure abstract color mapping
+  - Large output with fine-grained detail (97a05b5b: inputs up to 24x19)
+  - Any rule where small errors in one part cascade across the output
+
+--- NOTE ON WHICH FAILURES ARE STRUCTURAL VS SCALE ---
+
+  Dynamics instability (62c24649 pattern): STRUCTURAL to TRM. The recurrence has no
+  convergence guarantee or "stay" signal. The fully trained 45% TRM almost certainly shows
+  the same pattern — just affects fewer puzzles because well-trained dynamics are more
+  stable for familiar rule types.
+
+  Rule type failures (0d3d703e, 007bbfb7): PARTIALLY scale. Our model only saw 40 puzzles.
+  The full TRM (400 puzzles, 4xH100) has seen diverse rule types including color mappings
+  and fractal tiles. Some of these may be solvable at scale. But the 55% failure rate
+  on the full benchmark suggests TRM still hits a ceiling on certain rule categories.
+
+================================
+TURN 4 SYNTHESIS: ARCHITECTURE REQUIREMENTS (2026-03-23)
+================================
+
+CLEAN FAILURE MODE SUMMARY (final):
+
+  FAILURE A — RULE REPRESENTATION GAP:
+    Embedding vector cannot encode the rule (color permutation, arbitrary lookup tables).
+    No recurrence, no scale, no training helps. Representation is fundamentally wrong.
+    ~75% of unsolved puzzles likely fall here (never hit exact at any step).
+
+  FAILURE B — NON-CONTRACTIVE DYNAMICS + WRONG ATTRACTORS:
+    Correct answer IS reachable but dynamics don't hold it.
+    Two sub-problems that need to be solved TOGETHER:
+    (B1) Non-contractive: dynamics don't converge to any fixed point (2-cycles, oscillation)
+    (B2) Wrong attractors: even if dynamics converge, they may converge to wrong state
+    Evidence: 0d3d703e aug (2-cycle), 62c24649 (corruption), 007bbfb7 (backs off near-miss)
+    Would recover ~2-4 puzzles of the 40 if fixed. Important but not the main bottleneck.
+
+  FAILURE C — DEMO ISOLATION (root architectural ceiling):
+    Model never sees demo pairs at inference time. Rule must be encoded in embedding at
+    training time. Consequences: can't generalize to new rule types, can't self-verify,
+    can't zero-shot new puzzles. This is WHY Failure A exists — the embedding is the only
+    channel for rule information.
+
+WHAT A BETTER ARCHITECTURE MUST HAVE:
+
+  1. In-context rule induction (REQUIRED for general reasoner):
+     Demo pairs in the sequence. [demo_in₁|demo_out₁|...|test_in|???]
+     Rule is induced from context, not pre-trained in an embedding.
+     This removes Failure C entirely, and Failure A partially (rule complexity limited
+     by model capacity, not embedding size).
+
+     OPEN QUESTION — DOES RECURRENCE ACTUALLY USE THE DEMOS?
+     EXP 9 showed each ACT step is an independent full recompute (not iterative refinement
+     on a stable manifold). EXP 5 showed step 1 does 96% of the work. The concern: with
+     demos in-context, step 1 might still do all the work — now attending to demos instead
+     of an embedding, but still one-shot. Steps 2-16 remain idle unless the model actively
+     uses demo outputs as a reference signal to check and correct its evolving prediction.
+     This is plausible but NOT guaranteed by the architecture alone.
+     The training signal must reward genuine multi-step correction, not one-shot solve.
+     Concretely: RSM stochastic scheduling (random step for loss) would help here —
+     it forces the model to be correct at EVERY step, not just step 1, which creates
+     incentive to actually use the recurrence. Without this, a model trained with
+     deep supervision (TRM style) would still learn to one-shot solve at step 1 and
+     then idle or corrupt.
+     THIS IS AN ARCHITECTURE + TRAINING CO-DESIGN PROBLEM, not just "add demos."
+
+  2. Energy landscape with correct answer as dominant attractor (REQUIRED for stability):
+     Convergence alone is insufficient — wrong attractors are equally bad.
+     Need: contraction signal (stay when correct) + repulsion signal (leave when wrong).
+     See architecture idea C above for the two required loss terms.
+
+  3. Recurrence for adaptive depth (WORTH KEEPING):
+     Some rules need multi-step reasoning (4258a5f9 needed 4 steps to converge).
+     Fixed-depth transformer applies same depth to everything — wasteful for simple,
+     insufficient for complex. ACT-style recurrence gives per-instance compute allocation.
+     Combine with #2 to get recurrence that actually converges reliably.
+
+  4. Self-verification (HIGH VALUE with in-context demos):
+     With demos in the sequence, model can attend to its own partial predictions AND demos
+     simultaneously. The recurrence naturally enables this: later steps can "check" whether
+     the emerging output is consistent with what the demos imply. No architecture change
+     beyond putting demos in sequence — but training signal should encourage it.
+
+  5. Domain-agnostic tokenization (PRESERVE):
+     No 2D biases, no grid-specific architecture. [in|out|in|out|...|test] is universal —
+     works for grids, strings, numbers, any example-specified task. This is the property
+     that makes the architecture publishable beyond ARC.
+
+EMA NOTE (2026-03-23):
+  ema=False in our training (run_arc40_intensive.sh). Not causing any issues.
+  Model weight EMA (stabilizes training, commonly used in diffusion models) is completely
+  different from z_H state EMA (forward-pass update damping we discussed).
+  Weight EMA might smooth the late-stage training oscillation but irrelevant for dynamics.
+
+FIELD CONTEXT (updated 2026-03-23, from ecosystem report):
+
+  ECOSYSTEM STATE (Nov 2025 – Mar 2026):
+  - URM (Ubiquant AI, arXiv:2512.14693): Universal Transformer + ConvSwiGLU + TBPTL.
+    53.8% ARC-AGI-1, 16% ARC-AGI-2. Key finding: recurrent inductive bias (parameter reuse)
+    + nonlinear FFN is the key ingredient, not architectural elaboration. STILL uses per-puzzle
+    embeddings → no in-context rule induction. Our differentiator.
+  - RSM (Hakimi, arXiv:2603.15641): Keeps TRM backbone but ELIMINATES deep supervision.
+    Loss only at final step. Hidden state history fully detached. Stochastic outer-transition
+    scheduling (random # steps before loss). Result: 97.5% Sudoku-Extreme, 20× faster train,
+    scales to 20,000 test-time steps. This is the most important new finding for our work.
+  - RIMs (TU Darmstadt, arXiv:2603.05234): Proved TRM is a special case of a probabilistic
+    framework — "Simple RIM with Shared Weights + Identity Reweighter." TRM lacks importance
+    weighting → suboptimal trajectories. Adding principled reweighting improves all benchmarks.
+  - CGAR (Qasim & Zhang, arXiv:2511.08653): Curriculum learning on recursion depth. 1.71×
+    speedup, 100% halting accuracy, 11% fewer reasoning steps at inference.
+  - Test-time Adaptation (McGovern, arXiv:2511.02886): Pre-train on 1280 tasks, post-train
+    per-puzzle in 12,500 steps. Honorable mention at ARC Prize 2025.
+
+  CRITICAL ANALYSES THAT VALIDATE OUR WORK:
+  - Roye-Azar et al. (arXiv:2512.11847): Blank puzzle embedding → zero accuracy. Confirmed
+    our Failure C (demo isolation) independently. Confirmed shallow recursion: step 1 dominates,
+    augmentation + voting = ~11 pp of reported score.
+  - Ren & Liu (arXiv:2601.10679): HRM "guesses at fixed points" rather than reasoning.
+    Spurious fixed points, grokking dynamics. = our Failure B / Type 3 / Type 4 in different vocab.
+  - ARC Prize team: hierarchical architecture contributed minimally; +13 pp from outer loop alone.
+
+  ARC BENCHMARK STATE:
+  - ARC-AGI-1: saturated (LLMs at 90%+, considered contaminated). Not reliable metric.
+  - ARC-AGI-2: hard. Grand Prize ($700K, 85% private) UNCLAIMED as of Mar 2026. Best: Gemini
+    3 Deep Think 84.6% ($13.62/task). Under competition constraints: NVARC 24% (ensemble with
+    TRM components).
+  - ARC-AGI-3: announced for March 25, 2026. Interactive reasoning (first time). Favors
+    recurrent architectures if model can probe environment iteratively.
+
+  ADAPTIVE-DEPTH ARCHITECTURE DEVELOPMENTS:
+  - Think-at-Hard: extra iterations on only ~6% of tokens, not all. Prevents "latent
+    overthinking" that corrupts already-correct predictions. = our Type 3 failure mechanism.
+    Token-level ACT (per-position halting) is the solution.
+  - Huginn (arXiv:2502.05171): 3.5B recurrent model. In-context examples + recurrence →
+    productive use of up to 32 iterations, "more capacity to reason about context." This is
+    the existence proof that recurrence + in-context CAN work together.
+  - Looped Transformers (Saunshi et al., ICLR 2025): proved many reasoning problems solvable
+    by iterative algorithms can be solved by looped transformers with near-optimal depth.
+  - Energy-Based Transformers (arXiv:2507.02092): energy value per input-prediction pair,
+    minimize via gradient descent. 35% faster pretraining, 29% more inference-time improvement.
+    Most principled convergence guarantee of any architecture in the field.
+
+  IN-CONTEXT RULE INDUCTION: STILL UNSOLVED
+  No current architecture achieves in-context rule induction without per-puzzle adaptation.
+  Closest: ArcMemo (concept memory), Zhang et al. (visual rule summarization + textual
+  application). "Pure in-context learning with current architectures is insufficient for novel
+  ARC tasks." — field consensus. This is exactly our target differentiator.
+
+RSM INSIGHT — REVISES OUR CONTRACTION LOSS PROPOSAL:
+  RSM's training approach IS the contraction mechanism, implemented implicitly:
+  - Training loss only at final step + stochastic scheduling → model must treat every state
+    as potentially final → no "incremental progress" incentive → attractors at correct answers
+    are the only stable training equilibria → implicit contraction without explicit loss term.
+  - Deep supervision (TRM's approach) trains "direction toward answer" per step → oscillation.
+  - RSM's approach trains "be at the answer from any step" → convergent attractors.
+  REVISED PLAN: Use RSM training (no deep supervision, stochastic scheduling) instead of
+  explicit contraction + repulsion losses. Simpler and empirically validated.
+
+THINK-AT-HARD INSIGHT — ADDS TOKEN-LEVEL HALTING:
+  Our TRM has sequence-level ACT (halt the whole sequence). Type 3 failures often involve
+  1-3 tokens going wrong while the rest are correct. Token-level halting (per-position ACT)
+  freezes correct positions, continues refining wrong ones.
+  This directly addresses Types 1, 3, 4 failures in our taxonomy.
+
+RIM FRAMEWORK INSIGHT — IN-CONTEXT AS IMPORTANCE WEIGHTING:
+  TRM lacks importance weighting (identity reweighter). With demo pairs in the sequence,
+  the model can implicitly compute reweighting via attention to demos: "how consistent is my
+  current z_H state with what the demos imply?" The in-context demos ARE the importance
+  signal. This gives theoretical grounding for the in-context architecture under the RIM frame.
+
+CURRENT FOCUS (2026-03-23):
+  Build a better model. Publication follows from results, not the other way around.
+  The goal: understand TRM deeply through our own experiments, then improve from first
+  principles. Not copy-paste from papers. We dissect TRM, find what's actually happening
+  inside, and make targeted improvements guided by what we find.
+
+NOTES ON FIELD CONTEXT:
+  - RSM training (final-step loss, stochastic scheduling) is interesting and distinct from
+    SuRe's gated update — see SuRe section in architecture thoughts for the distinction.
+  - RIM importance weighting claim ("demos = importance signal via attention") is hand-wavy.
+    Don't claim what hasn't been built. If we pursue this, need an explicit mechanism.
+  - Parameter budget: a 7M param model doing both rule extraction AND rule execution
+    in one long sequence (3600-7200 tokens) is likely parameter-starved. URM needed ~4×
+    its base block for strong results. This is NOT just a scaling concern — it is an
+    open design challenge where genuine innovation is needed. Options:
+      (i)   Architectural novelty: new mechanisms that get more done per param (e.g.,
+            explicit rule extraction stage, structured latent representations, sparse
+            routing that separates rule extraction from rule execution).
+      (ii)  Scale moderately: go from 7M to 50-100M if needed. Not 7B — that changes
+            the research question entirely. The goal is a principled small model.
+      (iii) Hybrid: content-based embedding (Idea B) as a stepping stone — runs a small
+            encoder over demos to get the embedding, cheaper than full in-context sequence,
+            but tests whether the recurrence can use a richer rule signal.
+    No solution chosen yet. This is a primary open design question for phase 2.
+  - The combination nobody has: recurrence + in-context demos. Still open territory.
+    But we are not chasing this yet — TRM dissection + Coconut/Superposition read first.
+
+================================
+ARCHITECTURE THOUGHTS (updated 2026-03-22)
+================================
+
+BIGGER GOAL (2026-03-22):
+  Build a general-purpose reasoner — not just better ARC, but a precursor to AGI-class
+  capability. Architecture must be new, domain-agnostic, and converge fast.
+  "Pure autocomplete" property (convertible to language modeling) is still desirable,
+  but may need to be reconsidered if it's the bottleneck.
+
+WHAT TRM FUNDAMENTALLY CAN'T DO (architectural ceiling, not training scale):
+  1. In-context rule induction: TRM can't extract a rule from demo pairs at inference time.
+     The rule lives in the embedding (trained offline), not derived from context on-the-fly.
+  2. Zero-shot new puzzles: requires training the embedding. Can't generalize to new rule
+     TYPES it has never seen, because the weights encode rule-application not rule-discovery.
+  3. Self-verification: no mechanism to check "does my predicted output satisfy the demos?"
+     The model just autocompletes; it never checks its answer.
+  4. Convergence guarantee: no stable fixed-point attractor in the recurrence. The answer
+     can drift after being found. This is structural.
+
+SuRe lessons (all variants v1-v9.2 failed):
+  - TRM: z_H is unified (scratchpad = answer = same state). Messy but enables exploration.
+  - SuRe tried to separate scratchpad from answer → removed exploratory dynamics → plateau.
+  - SuRe also tried gated z_H update (EMA-style: z_H ← α*z_H + (1-α)*new_z_H) → failed.
+    This is a RUNTIME constraint on the dynamics — it throttles exploration during inference.
+  - Lesson: structuring or constraining the FORWARD PASS kills it. The "mess" is a feature.
+
+  RSM vs SuRe — critical distinction (2026-03-23):
+  - SuRe's gated update constrained the FORWARD PASS at runtime → throttled dynamics → plateau.
+  - RSM changes the TRAINING SIGNAL only (loss at final step + stochastic scheduling).
+    The forward pass is identical to TRM — no runtime constraint on z_H updates.
+    The dynamics are free; what changes is what the model LEARNS to do with them.
+    Result: model learns attractor dynamics without being forced into them at runtime.
+  - This distinction matters: runtime constraints kill TRM, training signal changes may not.
+
+IDEAS — REVISED:
+
+  A. IN-CONTEXT RULE INDUCTION (HIGHEST PRIORITY — addresses root ceiling)
+     The fundamental gap: TRM can't extract the rule from demos at inference time.
+     Solution: put the demo pairs IN the input sequence. Full ARC context as input.
+     Format: [demo_in_1 | demo_out_1 | demo_in_2 | demo_out_2 | ... | test_in | ???]
+     The model autocompletes ??? from the full context.
+     This IS still pure autocomplete. It IS domain-agnostic. It CAN be applied to LM.
+     Challenge 1: sequence becomes very long (4-8 grids × 900 = 3600-7200 tokens).
+     This is the ONLY way to get true rule induction without an embedding lookup.
+     This would require rethinking the recurrence over long sequences.
+
+     Challenge 2 (NOT YET SOLVED): Will recurrence actually do iterative work?
+     TRM today: step 1 does 96% of the work because the embedding already encodes the
+     answer. With demos in-context, the "one-shot signal" shifts from the embedding to
+     step 1 attending over demos. Nothing structurally forces steps 2-16 to do more
+     than step 1 already did. The recurrence may still be idle — just in a different way.
+     Genuine iterative refinement requires:
+       (a) Demo outputs in the sequence so the model can compare its prediction vs demos.
+       (b) Training signal that rewards multi-step correction (RSM stochastic scheduling
+           is the clearest candidate — forces correctness at every step, not just step 1).
+       (c) Possibly: token-level ACT so uncertain positions keep iterating while confident
+           ones freeze — otherwise correct tokens are re-processed 16 times unnecessarily.
+     How to verify recurrence is actually useful (not idle): after training, measure the
+     step curve. If step 1 is still 96% and steps 2-16 add nothing, the recurrence is
+     still idle even with demos. Target: a clear monotonic improvement across steps.
+
+     Challenge 3: parameter budget (see NOTES ON FIELD CONTEXT — this is an open design
+     challenge that requires innovation, not just a scaling concern).
+
+  B. CONTENT-BASED PUZZLE EMBEDDING (MEDIUM — easier step before A)
+     Instead of a lookup table per augment (memorization), compute the embedding
+     from the demo pairs via a small encoder (content-based).
+     Same architecture, just replace lookup with: encoder(demo_in_1, demo_out_1, ...).
+     This would allow generalization to new puzzles at inference time.
+     Still doesn't give the model demo context in the main sequence, but
+     removes the need to train an embedding per new puzzle.
+
+  C. CONVERGENCE / STABILITY MECHANISM (MEDIUM — fixes dynamics instability)
+     The recurrence has no convergence guarantee. Ideas:
+     - Gated update: z_H ← gate * z_H + (1-gate) * new_z_H  (EMA-like update on z_H state,
+       NOT EMA of model weights — model weight EMA is off: ema=False in training script)
+     - Explicit halt-in-place: when q_halt fires, freeze z_H (stop updating it)
+     - Actually enable ACT at eval time (currently hardcoded off)
+     - These don't fix the root ceiling but would help the 2-3% degradation we see.
+
+     CRITICAL CAVEAT (2026-03-23): Convergence alone is NOT sufficient.
+     Wrong attractors are just as bad as non-convergence.
+     The 0d3d703e aug 2-cycle shows both failure modes simultaneously: if we added
+     damping, the system might converge — but to which basin? Whichever is closer to
+     the embedding's initialization. If the embedding initializes near the wrong state,
+     a contractive map LOCKS IT THERE permanently.
+
+     The full requirement: the correct answer must be the DOMINANT (or global) attractor.
+     Wrong states must be repellers. This requires:
+     1. Contraction loss when correct: penalize ||z_H(t+1) - z_H(t)||² when answer = label
+        → teaches "stay at the answer once found"
+     2. Repulsion loss when stuck-wrong: penalize convergence when answer ≠ label AND
+        ||z_H(t+1) - z_H(t)||² ≈ 0 (i.e., dynamics are stalling at a wrong fixed point)
+        → teaches "don't settle for wrong states"
+     Together, these shape an energy landscape where correct answer = dominant attractor.
+     Either loss alone is insufficient.
+
+  D. VERIFICATION SIGNAL IN TRAINING (MEDIUM)
+     Add consistency loss: "does the predicted output for demo inputs match demo outputs?"
+     This would train the model to self-check. No architecture change needed.
+     Would help with rule application failures but not rule induction.
+
+  E. ACTIVE MANIFOLD / MoE (LOW PRIORITY until we understand the gap better)
+     Phase 1 found ~50/512 active dims. TRM may already do implicit specialization.
+     Making it explicit (MoE) adds complexity with unclear gain at 7M params.
+     Hold until after in-context rule induction is explored.
+
+  F. SPATIAL ENCODINGS (STILL REJECTED)
+     Breaks domain-agnostic property. Not pursued.
+
+================================
+TURN 3 ANALYSIS: RECURRENCE DYNAMICS — DEEP DIVE (2026-03-22)
+================================
+
+WHAT THE RECURRENCE IS ACTUALLY DOING (corrected mental model):
+  The recurrence is NOT iterating over demo examples.
+  It is doing ITERATIVE REFINEMENT of a single prediction for one fixed input grid.
+  Each ACT step = "think harder about how to transform THIS grid using the embedded rule."
+  z_L (scratchpad): re-reads the input grid at every step, computes what changes to make.
+  z_H (answer state): accumulates z_L's conclusions. Gets refined each step.
+  z_H[:, 0] controls halting. lm_head(z_H)[:, 16:] IS the answer.
+
+  Unlike iterative algorithms (gradient descent, message passing) that converge monotonically,
+  the z_H ↔ z_L loop has NO energy function, NO convergence guarantee.
+  It can converge, oscillate, or diverge depending on the rule and embedding state.
+
+--- FOUR DYNAMICAL REGIMES (new classification, from per-puzzle data) ---
+
+TYPE 1: IMMEDIATE LOCK (embedding has the answer, recurrence is irrelevant)
+  Examples: f2829549, aabf363d, 49d1d64f (base mode)
+  Pattern: exact=1.0 from step 1 through step 16. Zero change across all steps.
+  Interpretation: embedding already encodes the full answer. z_H is initialized to the
+  correct answer from step 1. The z_L injections don't change anything meaningful.
+  Token count: small (19, 63, 29). Rules: simple local or scaling transforms.
+  This is ~pure embedding memorization, zero recurrence benefit.
+
+TYPE 2: RECURRENCE CONVERGENCE (recurrence refines then stabilizes — the ideal)
+  Example: 4258a5f9 (base mode only!)
+  Pattern: step 1 = 97.98% (2 wrong), step 2 = 98.99% (1 wrong), step 3 = 98.99%,
+           step 4 = 100% exact → stays exact through step 16.
+  Interpretation: embedding initializes a "mostly right" state. Recurrence fixes the
+  remaining errors over 3 steps and then HOLDS. The fixed point is stable.
+  This is the ONLY puzzle where recurrence genuinely helps and is stable.
+  Key: the rule is local (neighborhood ring) — the recurrence can propagate local
+  corrections without destabilizing the whole output.
+
+TYPE 3: RECURRENCE DIVERGENCE (correct early, corrupted later — oscillation)
+  Examples: 62c24649 (both modes), 0d3d703e (aug mode — extreme case)
+
+  62c24649 base mode: exact at steps 1-4, drops to 0.9792 at step 5, RECOVERS to 1.0
+  at step 6, drops again at step 7, eventually settles at 0.9792 for steps 10-16.
+  This is transient oscillation — not a clean 2-cycle but chaotic flipping near the answer.
+  The model is "almost right" (1 cell wrong out of 48) but can't lock on.
+
+  62c24649 aug mode: exact at steps 1-3. Step 4: drops to 0.9375 (3 wrong), never recovers.
+  More catastrophic than base — the aug embedding initializes z_H differently, and when
+  the first corruption occurs at step 4, it's larger and permanent.
+
+  0d3d703e aug mode: THE SMOKING GUN FOR LIMIT CYCLES.
+  Steps: wrong(1), wrong(2), EXACT(3), wrong(4), EXACT(5), wrong(6), EXACT(7)...
+  Pattern: wrong at even steps, correct at odd steps (after step 2). Pure 2-cycle.
+  The z_H state alternates between TWO attractor basins with period 2.
+  One basin = correct answer (9 9 9 / 6 6 6 / 8 8 8).
+  Other basin = wrong answer (systematic wrong mapping).
+  This is a topological property: the z_H ↔ z_L loop is a period-doubling map,
+  not a contractive map. No amount of more steps will fix it.
+  The correct answer IS achievable (odd steps get it), but the dynamics won't stay there.
+
+TYPE 4: PLATEAU NEAR-MISS (never exact, asymptotically close)
+  Example: 007bbfb7 (fractal tiling)
+  Pattern: step 1 = 94.95% (5 wrong), step 2 CLIMBS to 98.99% (1 wrong!),
+           then BACKS AWAY to 96.97% (3 wrong) for all remaining steps.
+  This is the most tantalizing failure. At step 2, the system is 1 token away from perfect.
+  Then the recurrence makes it worse.
+  The fractal rule requires global reasoning: output[i*3+a][j*3+b] depends on input[i][j]
+  AND input[a][b] simultaneously. The rule needs two non-adjacent positions attended jointly.
+  This is achievable in one pass via self-attention, but maintaining it across z_H steps
+  causes gradual drift. Step 2 briefly captures the right global structure, step 3+ drifts.
+
+--- KEY INSIGHT: THE AUG EMBEDDING PARADOX ---
+
+For 4258a5f9:
+  - Base mode: converges at step 4, stays stable for 12 more steps. SOLVED.
+  - Aug mode: starts at 97.98% (same as base!), but never converges. Stuck at 97% forever.
+    At step 16 aug mode: floods output with color 8 (catastrophic).
+
+This means: the aug embedding (trained on 1000 augments) and base embedding (trained on 1)
+produce DIFFERENT initial z_H states for the same rule. The aug embedding has a stronger
+"pull" toward its memorized answer, which for this specific color augmentation is "almost
+right but subtly wrong." The recurrence cannot escape this pull. The base embedding has a
+weaker pull → recurrence has more freedom to converge to the correct fixed point.
+
+IMPLICATION: More embedding training does NOT equal better reasoning. It can lock the
+network into wrong attractors for complex rules.
+
+--- REVISED FAILURE MODE TAXONOMY ---
+
+Given the above, there are three root causes (not four as previously stated):
+
+ROOT CAUSE A — RULE REPRESENTATION CAPACITY:
+  The puzzle embedding cannot encode the rule at all.
+  Evidence: 0d3d703e base: 60% stuck for all 16 steps, exactly 1 column correct.
+  The color permutation lookup table cannot be stored in the embedding's geometry.
+  No amount of recurrence helps.
+
+ROOT CAUSE B — DYNAMICS INSTABILITY (limit cycle / non-contractive map):
+  The embedding CAN encode the rule (correct answer is reachable), but the z_H ↔ z_L
+  dynamics cannot hold the fixed point.
+  Evidence:
+  - 0d3d703e aug: exact at steps 3, 5, 7, 9... The correct answer IS in the state space,
+    but the dynamics create a 2-cycle. The fixed point is unstable.
+  - 62c24649: correct for 4 steps, then 1-3 cells corrupt. Near-fixed-point instability.
+  - 007bbfb7: 1 correct at step 2, backs away to 3 wrong at step 3+. Same phenomenon.
+  This is STRUCTURAL to TRM — the gradient-truncated training on H_cycles-1 steps without
+  gradient cannot train a contractive update rule. The system learns "make progress"
+  but not "stay at the answer."
+
+ROOT CAUSE C — SPATIAL APPLICATION GAP (EMBEDDING VS WEIGHT GENERALIZATION IMBALANCE):
+  The embedding encodes the rule correctly. The weights roughly know how to apply it.
+  But for the specific test input (never seen during training), the weights fail on
+  a small fraction of tokens that require spatial reasoning over the full grid.
+  Evidence: 007bbfb7 at step 2: 98.99% (1 token wrong). 4258a5f9 aug: 97.98% forever.
+  These are "last mile" failures where everything is right except a few edge cases.
+
+NOTE ON 4258a5f9 BASE vs AUG:
+  Base mode SOLVES it (Type 2 behavior) = ROOT CAUSE C is addressable with recurrence.
+  Aug mode FAILS it (Types 3/4 combined) = ROOT CAUSE B takes over when embedding is
+  over-trained. This is actually the strongest evidence that fixing dynamics stability
+  would give significant gains.
+
+--- WHAT THIS MEANS FOR A NEW ARCHITECTURE ---
+
+The ideal dynamics should be CONTRACTIVE near the correct answer:
+  - If z_H = correct answer + small perturbation → update brings it BACK toward correct.
+  - This is the fixed-point stability condition: Jacobian eigenvalues < 1 near the attractor.
+  - TRM has no mechanism enforcing this. The gradient-truncated H_cycle training doesn't
+    teach the network to maintain stability — only to make progress.
+
+For the 2-cycle (0d3d703e aug):
+  - A contractive map would damp oscillations → convergence.
+  - A gated update (z_H ← alpha*z_H + (1-alpha)*new_z_H) would introduce damping.
+  - Or: EMA with learned decay coefficient.
+
+For the near-miss plateau (007bbfb7):
+  - The problem is NOT dynamics — it's that the recurrence is still "thinking" even
+    after getting the right answer. A "done" signal would help. But the deeper issue
+    is that global reasoning (fractal rule) may need a different computation model.
+
+For the in-context rule induction failure (0d3d703e base):
+  - No amount of dynamics fixing helps when the embedding can't encode the rule.
+  - Need to put demo pairs in the sequence and let the model INDUCE the rule from context.
+
+================================
+THE CORE DIAGNOSTIC QUESTION
+================================
+
+TRM fails on some ARC puzzles. The failure falls into one of three categories
+with very different architectural implications:
+
+  1. RULE INDUCTION FAILURE
+     - Model doesn't understand the transformation rule from demo pairs
+     - Fix: better demo pair encoding, content-based puzzle embeddings
+
+  2. RULE APPLICATION FAILURE
+     - Model understands the rule but can't apply it to a new test input
+     - Fix: better generalization in the recurrent dynamics
+
+  3. DYNAMICS FAILURE
+     - Recurrent steps don't converge (oscillation, instability)
+     - Same failure SuRe tried to fix on Sudoku/Maze
+     - Now confirmed: halt_steps=16 always, and late-stage oscillation in accuracy
+     - Fix: needs different approach than SuRe (SuRe caused plateau)
+
+Experiments below are designed to distinguish these three failure modes.
+
+================================
+EXPERIMENT 1: Per-Puzzle Breakdown
+================================
+Priority: HIGH — run first, almost free
+Status: NOT YET RUN
+
+Method:
+  - Analyze the evaluator output from the best checkpoint
+  - The ARC evaluator saves submission.json and per-puzzle predictions
+  - Cross-reference which puzzle IDs are solved vs not
+  - Look up those puzzles in kaggle/combined/arc-agi_training_challenges.json
+
+Questions to answer:
+  - Which 4 puzzles are the model failing on?
+  - What do they have in common? (grid size, color count, rule type)
+  - Rule types: geometric transform, counting, pattern completion, object manipulation
+
+Output: map of "what type of reasoning TRM can/can't do" on ARC
+
+================================
+EXPERIMENT 2: ACT Step Curve Per Puzzle
+================================
+Priority: HIGH — critical given halt_steps=16 finding
+Status: NOT YET RUN
+
+Background: halt_steps is ALWAYS 16. The model never halts early even at 90% exact.
+The question is: does accuracy improve monotonically through those 16 steps,
+or does it find the answer early and then degrade (oscillation)?
+
+Method:
+  - Run eval and record per-step predictions (at step 1, 2, 4, 8, 12, 16)
+  - Compare token accuracy and exact accuracy per step, per puzzle
+  - Separate analysis for solved vs unsolved puzzles
+
+Three patterns to look for:
+  A. Monotonically improving → recurrence is doing useful work throughout
+  B. Improves then degrades → OSCILLATION after finding answer (critical finding)
+  C. Correct at step 1, stays correct → single-pass solving, recurrence unnecessary
+  D. Wrong at all steps → recurrence not helping at all
+
+Implication of Pattern B: the model finds the answer then "forgets" it as more
+steps run. This would explain the late-stage eval oscillation and is an
+important failure mode for the architecture.
+
+Implementation: modify eval loop to capture and log predictions at each ACT step.
+
+================================
+EXPERIMENT 3: Demo vs Test Position Accuracy
+================================
+Priority: HIGH — most targeted test for induction vs application
+Status: NOT YET RUN
+
+Context: ARC sequence contains:
+  - Demo pairs: [input_1, output_1, input_2, output_2, ...]  (model sees correct outputs)
+  - Test: [test_input, ???]  (model must predict test_output)
+
+Method:
+  - Measure token accuracy separately for demo output positions vs test output positions
+  - Compare within the same puzzle
+
+Interpretation:
+  - Demo accuracy >> Test accuracy → model reproduces patterns it's shown
+    but can't generalize → RULE APPLICATION FAILURE
+  - Both low → model isn't even learning from demos → RULE INDUCTION FAILURE
+  - Both high → model is generalizing (this is the solved puzzles)
+
+Implementation: requires modifying eval loop to track which positions
+are demo outputs vs test outputs. IGNORE_LABEL_ID marks non-supervised positions
+in labels.npy — need to check the dataset format carefully.
+
+================================
+NEXT EXPERIMENT SERIES: TRM DISSECTION (planned 2026-03-23)
+================================
+
+Goal: understand what TRM is actually computing INTERNALLY before changing anything.
+We know input/output behavior (step curves). We don't know the mechanism.
+All experiments run on the existing checkpoint. No new training.
+
+NOTE ON APPROACH: Build a better model through deep understanding of what's failing
+and why. Not copying paper architectures wholesale. Every change we make should be
+motivated by something we observed directly.
+
+--- EXP 3: ACT Halt Signal Per-Puzzle (q_halt Calibration at eval) ---
+Status: DONE (2026-03-23)
+Script: analysis/exp3_act_eval.py
+Results: analysis/results/exp3_act_eval/
+
+Method: Run 16 steps (model.eval(), no model changes). At each step, capture both
+        predictions AND q_halt_logits. For each puzzle: report accuracy, halt logit,
+        and whether q_halt > 0 (would-halt) per step.
+
+Key findings (base mode, single example per puzzle):
+  - f2829549 (Type 1):   q_halt fires at step 1 (logit=2.34), stays ~3.1 throughout.
+                          Perfectly calibrated. q_halt = 100% correct states = 100% stable.
+  - 4258a5f9 base (Type 2): q_halt fires at step 1 (logit=0.55) when still WRONG.
+                          Dips at step 2 (-0.11), fires again at step 3, then strong
+                          from step 4 when correct. Enabling ACT at eval would ABORT
+                          the one Type 2 success — halt at step 1 before convergence.
+  - 0d3d703e aug (2-cycle): q_halt NEVER fires (always negative, -0.86 to -1.70).
+                          Weakly oscillates in sync with correctness but never crosses 0.
+                          Enabling ACT at eval: NO EFFECT for this puzzle.
+  - 62c24649 aug:         q_halt fires from step 1 (0.51) and stays high (>0.85).
+                          Fires even when accuracy drops from step 4 onwards.
+                          "Calibrated" only by coincidence (step 1 happens to be correct).
+  - 4258a5f9 aug (catastrophic): q_halt jumps to ~3.0 from step 2. All steps exact=0.
+                          Maximally confident, completely wrong.
+  - 007bbfb7 (near-miss): q_halt fires at step 2 (~0.6), stays there. All steps wrong.
+
+Summary: 12/40 calibrated (base), 11/40 (aug). 18/40 never halt at all (base).
+Verdict: Enabling ACT at eval would NOT improve accuracy. Would hurt 4258a5f9 base
+(kills the only Type 2 convergence), do nothing for 0d3d703e (never fires), and
+provide only coincidental benefit for 62c24649.
+
+--- EXP 4: q_halt Calibration — Precision/Recall Over All Aug Examples ---
+Status: DONE (2026-03-23)
+Script: analysis/exp4_halt_calibration.py
+Results: analysis/results/exp4_halt_calibration/
+
+Method: 10 aug examples × 40 puzzles = 400 examples × 16 steps = 6400 (example, step)
+        pairs. Compute precision/recall/AUROC of q_halt logit as correctness predictor.
+        Per-puzzle: correlate per-step halt_rate with per-step exact_rate.
+
+Global calibration results:
+  AUROC(q_halt → correct):    0.9023  ← misleading — see below
+  P(correct | halt fires):    0.2194  ← 22% precision
+  P(correct | halt NOT fires):0.0102  ← no-halt = almost certain wrong (99%)
+  P(halt | correct):          0.9520  ← halt fires on 95% of correct states
+  Baseline P(correct):        0.1108
+
+  The AUROC=0.90 is an ARTIFACT of between-puzzle discrimination, not within-puzzle
+  calibration. Solved puzzles have high q_halt AND high accuracy. Hopeless puzzles
+  have scattered q_halt. Across puzzle types, q_halt separates them well. Within
+  individual dynamic-failure puzzles, it fails completely.
+
+Per-puzzle standout findings:
+  62c24649: AUROC=0.308, corr=-0.981 (near-perfect INVERSE predictor!)
+    - Exact% drops from 50% (step 1) → 20% (steps 4-16)
+    - Halt% RISES from 70% (step 1) → 100% (steps 4+)
+    - As accuracy collapses, q_halt becomes MORE confident. Classic wrong-attractor lock.
+  aedd82e4: AUROC=0.208, corr=-0.947 — another inverse predictor.
+    - 100% halt rate, 0.6% exact rate. Maximally confident, always wrong.
+  0d3d703e: AUROC=0.683, corr=+0.402 — partial calibration, weak.
+    - Limit cycle creates no stable attractor → q_halt oscillates near 0, can't commit.
+  4258a5f9: AUROC=0.783 — decent between-aug discrimination, but in aug catastrophic
+    case q_halt fires at ~3.0 even when completely wrong.
+  f2829549: AUROC=0.140 — degenerate (puzzle always correct, no signal to discriminate).
+
+Core finding: q_halt is a STABILITY DETECTOR, not a CORRECTNESS DETECTOR.
+  - It learned: "is z_H not changing much?" — a proxy for convergence.
+  - This works for Type 1 puzzles where correct = stable.
+  - Fails for wrong attractors: they also stabilize → q_halt fires confidently on wrong states.
+  - Training objective "predict if answer is correct" cannot be learned without access to
+    ground truth for comparison. The only thing in z_H[:,0] (puzzle emb position 0,
+    which is what q_halt queries) is the current state — not a comparison against demos.
+  - To truly verify correctness, the model would need demo outputs in context (Failure C).
+
+--- EXP 5: Step 0 Baseline ---
+Status: DONE (2026-03-23)
+Script: analysis/exp5_step0_baseline.py
+Results: analysis/results/exp5_step0_baseline/
+
+Method: Step 0 = lm_head(H_init broadcast) — same vector for ALL inputs, no embedding,
+        no grid, no recurrence. Then steps 1-16 as normal.
+
+Global results:
+  Step 0 (H_init):  token=0.3496, exact=0.0000
+  Step 1:           token=0.7720, exact=0.1000
+  Step 16:          token=0.7865, exact=0.1250
+  Step 0→1 jump:    +0.4224 token  ← almost all accuracy gained in ONE ACT step
+  Step 1→16 drift:  +0.0146 token  ← 15 more steps add almost nothing globally
+
+H_init = 34.96% token accuracy is NOT surprising: H_init is a learned vector (same
+for all inputs) that encodes a background-color prior. ARC outputs have ~35% color 0
+(background). H_init learned to predict color 0 everywhere. Confirming: 0d3d703e
+(no color 0 in output) = 0.00% at step 0. aabf363d (heavy background) = 53.97%.
+
+One ACT step = 36 transformer passes (3×6×2) over all 916 tokens with the puzzle
+embedding. This is a deep computation — not trivial. The finding is not that "step 1
+is powerful" but that steps 2-16 (each also 36 passes) add almost nothing.
+
+Per-puzzle key findings:
+  f2829549, aabf363d, 49d1d64f (Type 1): step 0 → step 1 = direct solve (100% exact).
+    Steps 2-16 = exactly 0 additional value.
+  0d3d703e (base): step 0=0%, step 1=60% (+60pp in one step), steps 2-16 = stuck at 60%.
+    Recurrence adds NOTHING after step 1. The embedding encodes 60% of the lookup table
+    in one pass and can't go further. Rule doesn't fit in embedding capacity.
+  0d3d703e (aug): step 0=0%, step 1=60%, then period-2 oscillation (100%/60% alternating).
+    The CORRECT answer is reachable but dynamics can't hold it.
+  007bbfb7: step 0=45%, step 1=94.95%, step 2=98.99% (peak, +4pp), steps 3-16=96.97%.
+    Two useful recurrent steps then regression. Recurrence useful but unstable.
+  4258a5f9 (base, Type 2): step 0=36%, step 1=97.98% (1 token wrong), step 2-3=98.99%
+    (still 1 wrong), step 4=100% exact. Each step fixes ~1 token. GENUINE iterative
+    refinement — and the ONLY puzzle where recurrence is doing its intended job.
+  4258a5f9 (aug): step 0=36%, step 1=97.98% (IDENTICAL to base at step 1!), steps 2-16
+    back off to 96.97%. Same start, recurrence diverges differently.
+  62c24649: step 0=25%, step 1=100% exact, stays correct steps 2-4, corrupts at step 5.
+    One step solves it, recurrence degrades the correct answer.
+
+Aug vs base at step 0: IDENTICAL (H_init same for all). Step 1 differences = purely
+the embedding + input grid effect. The aug/base divergence in behavior is entirely
+in steps 2+ — the embeddings affect recurrent dynamics, not the initial processing.
+
+KEY INTERPRETATION (2026-03-23):
+The failure mode is not "step 1 is too powerful" — it is that recurrence has NO
+USEFUL ERROR SIGNAL BETWEEN STEPS.
+
+At step 2, the model has: z_H (step-1 prediction) + the SAME input grid. To improve,
+it would need to compare its step-1 prediction against ground truth to identify errors.
+But ground truth is not in the input — it's in the demo outputs, which TRM never sees.
+
+Self-correction is only possible when the rule is DERIVABLE FROM THE TEST INPUT ALONE.
+4258a5f9 (ring detection): test grid encodes the rule → model can compare prediction
+  against input and correct individual tokens. Genuine recurrence.
+0d3d703e (color permutation): rule is a hidden lookup table, not derivable from test
+  grid → model cannot identify errors without demo pairs → recurrence spins.
+
+This unifies all three failure modes:
+  Failure C (demo isolation) → no cross-step error signal → recurrence is idle
+  Failure B (dynamics instability) → recurrence corrupts because no "stay here" signal
+  Failure A (rule representation gap) → not enough embedding + C means no fallback
+
+ARCHITECTURAL IMPLICATIONS (from EXP 5 synthesis):
+  1. Demo pairs in-context (HIGHEST PRIORITY):
+     - Removes embedding shortcut → step 1 can no longer solve most puzzles alone
+     - Forces genuine recurrence: model must iterate to extract rule from demos
+     - Creates a real error signal: compare prediction against demo outputs at each step
+     - Directly addresses why recurrence is idle: with demos, there IS something to compare
+  2. RSM final-step loss only (HIGH PRIORITY, training-signal change only, no arch change):
+     - Loss at step 16 only → model learns not to degrade correct step-1 answers
+     - Fixes 62c24649 (corrupts at step 5) and 007bbfb7 (regresses at step 3) for free
+     - No runtime constraint on forward pass (avoids SuRe plateau failure mode)
+  3. Token-level ACT (MEDIUM PRIORITY):
+     - Per-position halt → correct tokens stop after step 1, hard tokens keep iterating
+     - Prevents recurrence from corrupting already-correct positions
+     - Would have saved 97 correct tokens in 4258a5f9 from 15 unnecessary re-computations
+  4. Memory banks (LOW PRIORITY, likely not the right abstraction):
+     - z_H is already 916×D — full sequence memory. Bottleneck is not memory capacity.
+     - More memory doesn't help without a reference signal to compare against.
+
+--- EXP 6: Demo Input Accuracy (Weight Generalization Test) ---
+Status: DONE (2026-03-23)
+Script: analysis/exp6_demo_accuracy.py
+Results: analysis/results/exp6_demo_accuracy/
+
+Method: For each of the 40 base ARC puzzles, load all 5 TRAINING demo examples AND
+        the 1 TEST example. Same puzzle identifier (same embedding) for both.
+        Run 16 ACT steps. Compare peak exact accuracy: demo vs test.
+
+Results:
+  VERDICT COUNTS:
+    BOTH_SOLVED:                  6/40  (the 6 previously-solved puzzles)
+    WEIGHT_GENERALIZATION_FAILURE: 24/40  ← primary bottleneck
+    RULE_REPRESENTATION_FAILURE:   9/40
+    MIXED:                         1/40  (62c24649: demo=0.67, test=1.0)
+
+  Weight generalization failures (demo solves, test=0%):
+    - 10 puzzles: demo=100%, test=0% (perfect training overfitting, zero generalization)
+    - 14 puzzles: demo=33-75%, test=0%
+    - Includes 007bbfb7: demo=60% (3/5 training grids solved!), test=0%
+
+  Rule representation failures (neither demo nor test solvable):
+    - 0d3d703e: demo=0%, test=0%  (color lookup table unrepresentable even in training)
+    - 41e4d17e, d2abd087, 7fe24cdd, a85d4709, 08ed6ac7, 6b9890af: all 0%/0%
+    - b2862040, 54d9e175: 25% demo / 0% test (partial, very weak)
+
+CORE FINDING: The primary bottleneck is WEIGHT GENERALIZATION, not embedding capacity.
+  For 24/34 failing puzzles, the model DOES know the rule (can apply it to training grids)
+  but the weights fail to generalize spatially to the test grid.
+  The puzzle embedding is NOT the bottleneck for 60% of failures.
+
+WHY this happens:
+  - Each puzzle variant has only 5 training examples (specific spatial configs)
+  - Weights memorize "how to apply this rule to these 5 grids" not the general rule
+  - Test grid has a different spatial config → weights fail
+  - With only 5 training examples per variant, spatial overfitting is unavoidable
+
+REVISED FAILURE TAXONOMY (post EXP 6):
+  Failure A (Rule representation): 9 puzzles, rule unrepresentable even for training grids
+  Failure B (Weight generalization): 24 puzzles, rule works on training but not test grids
+  Both A and B are caused by Failure C (demo isolation): without demos in context,
+  the weights must generalize from 5 training grids per variant, which is too few.
+
+ARCHITECTURAL IMPLICATION (strongest from all experiments):
+  In-context demos fix BOTH failures:
+  - Failure B: no need to generalize spatially from weights — model sees demos + test
+    at inference time and can directly compare spatial patterns
+  - Failure A: rule induction from context replaces rule memorization in embedding
+  This is no longer a hypothesis — EXP 6 confirms it is the right priority.
+
+--- EXP 7: z_H Change Magnitude Across Steps ---
+Status: DONE (2026-03-23)
+Script: analysis/exp7_zh_dynamics.py
+Results: analysis/results/exp7_zh_dynamics/
+
+Method: At each ACT step, compute Frobenius norm of ||z_H(t) - z_H(t-1)||.
+        Split into puzzle_emb positions (0:16) and grid positions (16:916).
+        Focus puzzles: 0d3d703e (base+aug), 4258a5f9, 62c24649, 007bbfb7.
+
+NOTE: step 1 Frobenius = inf (numerical). The H_init → z_H(step 1) jump is
+      extremely large (model goes from near-zero prior to full prediction).
+      All subsequent steps are finite. This confirms EXP 5: step 1 is enormous.
+
+Per-puzzle key findings:
+
+  0d3d703e base (stuck at 60%):
+    Step 2: ΔzH=549. Steps 2→16: monotonically decreasing to 5.
+    Token accuracy: EXACTLY 60.0% at ALL 16 steps — never changes.
+    Finding: WRONG FIXED POINT CONVERGENCE. The model converges to a stable wrong
+    attractor at ~60% token accuracy. By step 10-16, the change is ~5-9 units —
+    approaching a fixed point. This is NOT oscillation — it's stable wrong convergence.
+
+  0d3d703e aug (period-2 limit cycle):
+    Steps 3-16: ΔzH oscillates NOT in magnitude but is constant at ~110-115 Frobenius.
+    Token alternates 0.60/0.55 (period-2), but the MAGNITUDE of change is steady.
+    Finding: TRUE LIMIT CYCLE with constant amplitude. The dynamics orbit a path in
+    state space with steady ~110-unit steps. Direction alternates; magnitude doesn't.
+    This is a topological cycle, not a damped oscillation.
+
+  4258a5f9 base (the Type 2 convergence case):
+    Step 2: ΔzH=273. Step 3: ΔzH=80. Step 4 (first exact=1): ΔzH=217 ← SPIKE UP.
+    Steps 5-11: decreasing from 74 → 4.4. Steps 12-15: re-increasing to 18.
+    Finding: CONVERGENCE IS A LARGE STATE JUMP, NOT SETTLING. At the moment the model
+    first gets the correct answer (step 4), the Frobenius INCREASES vs step 3.
+    After convergence, z_H keeps moving (5-18 units per step) but stays correct.
+    There is NO stable fixed point — the model traverses a CORRECT-ANSWER MANIFOLD:
+    z_H moves substantially but the argmax tokens remain in the correct region.
+
+  007bbfb7 (near-miss plateau, 1 token off at step 2):
+    Step 2→3: 235 → 80 (significant drop). Steps 4-16: ~25-35, roughly constant.
+    CRITICAL: Steps 7-16: emb Frobenius ≈ grid Frobenius (sometimes emb LARGER).
+    Finding: The ongoing dynamics (steps 7-16) are DOMINATED BY PUZZLE EMB POSITIONS,
+    not grid output positions. The 3 wrong tokens in the grid are not being addressed
+    by the continuing computation. The model is "thinking" in embedding space while
+    the wrong output positions are being ignored.
+
+  62c24649 (correct steps 1-4, corrupts at step 5):
+    Step 4 (last correct): ΔzH=24.6. Step 5 (first corrupt): ΔzH=19.8.
+    Finding: CHANGE MAGNITUDE DOES NOT PREDICT CORRUPTION. The Frobenius at
+    the corruption step is SMALLER than the preceding correct step. There is no
+    detectable signal before corruption occurs. After step 5: oscillates ~7-20 units
+    in an irregular pattern while accuracy stays degraded.
+
+REVISED DYNAMICAL PICTURE (post EXP 7):
+
+  TRM's recurrence does NOT converge to fixed points, even for correctly-solved puzzles.
+  After solving a puzzle, z_H keeps changing substantially (~5-20 Frobenius per step)
+  while remaining within a correct-answer region. This is not a stable fixed point —
+  it is a correct-answer manifold that the dynamics traverse.
+
+  Three regimes distinguished by EXP 7:
+    (a) Wrong fixed point attractor: converges to stable wrong state (0d3d703e base)
+    (b) Limit cycle: orbits between wrong states with constant amplitude (0d3d703e aug)
+    (c) Correct manifold traversal: keeps moving but stays correct (4258a5f9, solved puzzles)
+
+  EXP 7 REVISION of prior analysis:
+    - Prior claim "4258a5f9 converges to a stable fixed point" → WRONG.
+      The model never settles. It enters a correct manifold at step 4 via a large jump
+      and then continues moving (5-18 units) through that manifold.
+    - Prior claim "0d3d703e aug shows limit cycle" → CONFIRMED, but clarified:
+      the cycle has constant AMPLITUDE (~110), not alternating amplitude.
+
+IMPLICATIONS FOR TRAINING/ARCHITECTURE:
+  1. RSM (final-step loss, stochastic scheduling) remains valid BECAUSE there's no
+     fixed point. RSM trains "be correct at any step" not "converge to a fixed point."
+     This is consistent with the manifold-traversal behavior we observe.
+  2. Token-level ACT is still the cleanest solution for corruption failures:
+     since change magnitude gives no warning before corruption (62c24649), the only
+     reliable mechanism is per-token freeze when confident. Correct tokens stop;
+     uncertain tokens keep iterating.
+  3. The 007bbfb7 result (dynamics trapped in emb space, not fixing grid) suggests
+     that the recurrence has an "attention allocation" problem: when stuck, it cycles
+     in a subspace that doesn't affect the output. In-context demos would give the
+     recurrence a concrete reference signal (demo outputs) to compare against, forcing
+     updates in the output-relevant dimensions.
+
+--- EXP 8: Embedding Ablation ---
+Status: DONE (2026-03-23)
+Script: analysis/exp8_embedding_ablation.py
+Results: analysis/results/exp8_embedding_ablation/
+
+Method: 3 variants per puzzle (test split, base puzzle, 1 example):
+  (a) Correct embedding — correct puzzle identifier
+  (b) Zero embedding   — blank identifier (pid=0, '<blank>', untrained)
+  (c) Wrong embedding  — next group's base puzzle identifier
+
+Aggregate results:
+  Step 1 exact:  correct=10.0%  zero=5.0%  wrong=2.5%
+  Peak exact:    correct=17.5%  zero=7.5%  wrong=2.5%
+  Puzzles solved (>50%): correct=7/40  zero=3/40  wrong=1/40
+  Avg zero emb improvement step1→16: Δtok=-0.01 (slight degradation)
+
+EMBEDDING-INDEPENDENT puzzles (solved equally with zero and correct embedding):
+  aabf363d:  correct=1.0 / zero=1.0 / wrong=1.0  (also solved with WRONG embedding!)
+  49d1d64f:  correct=1.0 / zero=1.0 / wrong=0.0  (wrong embedding HURTS vs zero)
+  3618c87e:  correct=1.0 / zero=1.0 / wrong=0.0
+
+  These 3 puzzles have rules fully derivable from the input grid without any embedding.
+  The weights alone solve them. The puzzle embedding is irrelevant.
+  aabf363d: even a WRONG embedding doesn't hurt it. Completely insensitive.
+  49d1d64f: wrong embedding is WORSE than zero (0.38 vs 1.0 token) — wrong rule actively
+            interferes with the weight-based solution.
+
+KEY FINDINGS:
+
+  1. 37/40 puzzles require the correct embedding. Removing it drops accuracy to 0%.
+     The embedding IS the rule signal. Without it, no solve.
+
+  2. Wrong embedding ≠ applying the wrong rule. For most puzzles, wrong = garbage
+     (fails immediately). The model cannot coherently transfer a wrong rule — it just
+     produces noise. Wrong embedding can actively HURT vs zero embedding (49d1d64f case).
+
+  3. Zero embedding → recurrence converges to trivial attractor (0% accuracy) by step 5.
+     0d3d703e: zero embedding starts at 40% (H_init background prior), degrades to 0% by
+     step 5. The recurrence's "natural" fixed point without a rule is ALL BACKGROUND COLOR.
+     No rule signal = model falls back to predict-background-everywhere.
+
+  4. Recurrence without rule signal is slightly harmful (avg Δtok=-0.01). Not neutral —
+     it actively finds the wrong attractor. Recurrence is only useful WITH a rule signal.
+
+  5. The 3 embedding-independent puzzles are a proof of concept: TRM's weights CAN learn
+     general transformations that apply from the input alone, without embedding lookup.
+     These are simple, input-derivable rules. In-context demos would extend this to
+     complex rules by providing rule information via context instead of embedding lookup.
+
+ARCHITECTURAL IMPLICATION:
+  EXP 8 confirms demo isolation from a clean ablation angle. The embedding = rule.
+  Removing it reveals the trivial background-color attractor. The 3 embedding-independent
+  puzzles (rules inferable from input) show what a "weights-only" generalization looks like —
+  exact, immediate, zero embedding needed. This is the desired regime for in-context learning:
+  replace the embedding lookup with actual demo pairs in context, let weights learn to apply
+  rules from context rather than memorized lookup tables.
+
+--- EXP 9: Active Manifold on ARC ---
+Status: COMPLETE (2026-03-23)
+Results: analysis/results/exp9_active_manifold/
+Script: analysis/exp9_active_manifold.py
+
+Context: Phase 1 analysis on Sudoku/Maze found ~50 of 512 hidden dimensions are
+"active" (changing during solving). Causal: zeroing those 50 kills performance.
+ARC result is fundamentally different.
+
+Method:
+  - Activity = z_H.std(axis=0).mean(axis=0) per dim, across all 16 ACT steps
+  - Global top-50 dims: mean activity across all 40 puzzles
+  - Pairwise overlap matrix between all puzzle pairs
+  - Causal ablation: zero global top-50 dims in z_H AND z_L BEFORE each forward call
+
+Results (hidden_size=512, top_k=50):
+
+  GLOBAL TOP-50 DIMS:
+  [68, 171, 434, 335, 189, 330, 63, 90, 67, 511, ...]
+  Top-50 account for only 17.4% of total activity (mean 19.8% per puzzle).
+  This is NOT sparse — computation is distributed across all 512 dims.
+  Contrast with Sudoku: ~50 dims accounted for the majority of activity there.
+
+  CAUSAL ABLATION (two variants, v2 run):
+  Both ablation variants show zero effect on ALL 40 puzzles (0/40 affected).
+
+  Variant A (carry-only, steps 2-16): zeros active dims in carry before each step.
+    NOTE: step 1 is NOT ablated — model.forward() resets carry to H_init on the
+    first call. This variant tests whether dims need to be in the carry between steps.
+  Variant B (H_init+carry, all steps): also patches model.inner.H_init[zero_dims]=0
+    before the run. Step 1 uses zeroed H_init. This is the proper full ablation.
+
+  Variant B result: solved puzzles still solve (1.0→1.0), unsolved still fail (0.0).
+  Zero drop for all 40 puzzles from both variants.
+
+  This STRENGTHENS the original conclusion: the 36 transformer passes per step can
+  compute the correct answer entirely from the remaining 462 dims + embedding + input,
+  even when the active dims are 0 from the very start (H_init). Active dims are not
+  a necessary input — they emerge from the forward pass each time.
+
+  OVERLAP (solved vs unsolved):
+  Solved puzzles (7): mean overlap = 0.291  ← LOWER
+  Unsolved puzzles (33): mean overlap = 0.522  ← HIGHER
+  Counterintuitive but interpretable: unsolved puzzles all activate the SAME
+  confused/default dims (especially dim 68 which appears in top-3 for ~70% of
+  unsolved puzzles). Solved puzzles each use their own unique dim pattern.
+
+  DIM 68 = "CONFUSED ATTRACTOR":
+  Dim 68 is top-1 globally and appears in top-3 for nearly every unsolved puzzle
+  (d8c310e9, 941d9a10, d2abd087, fcc82909, 0d3d703e, 4c5c2cf0, fcb5c309, etc.).
+  It's the dominant output of the model's default/wrong-attractor state.
+
+  SOLVED PUZZLE DIMS ARE IDIOSYNCRATIC (memorized):
+  f2829549: top3=[191, 92, 485] overlap=0.140
+  49d1d64f: top3=[111, 248, 190] overlap=0.100  ← most unique
+  8be77c9e: top3=[79, 497, 353] overlap=0.120
+  aabf363d: top3=[63, 33, 81] overlap=0.260
+  Each solved puzzle occupies its own representational niche (via memorization/
+  weight specialization), not a shared algorithm.
+  4258a5f9 (converges via recurrence): top3=[44, 68, 40] overlap=0.600 — highest
+  among solved, still has dim 68 (model uses recurrence + correct manifold).
+
+KEY FINDINGS:
+  1. NO sparse causal manifold for ARC (unlike Sudoku). Computation is distributed.
+  2. Active dims are causally unnecessary at ANY step — including step 1. Verified
+     by H_init ablation (Variant B): even with top-50 dims zeroed in H_init, all
+     7 solved puzzles still solve. The 36 transformer passes per step derive the
+     answer entirely from the remaining 462 dims + embedding + grid.
+  3. Dim 68 = confused attractor. Its dominance quantifies "model doesn't know rule."
+  4. Solved puzzles: each found a unique memorization niche. Not a shared algorithm.
+  5. The "active manifold" concept doesn't transfer from Sudoku to ARC — confirms
+     TRM is doing per-puzzle memorization, not general rule induction.
+
+IMPLICATION FOR ARCHITECTURE:
+  The distributed activity + zero causal effect reinforces EXP 5 (step 1 does 96%
+  of work). Each ACT step is a full, independent recompute — not iterative refinement
+  on a stable manifold. A real reasoning model would show concentrated causally
+  necessary dims that EVOLVE over steps as the rule is derived. TRM shows none of this.
+
+================================
+ARCHITECTURE DIRECTION (updated 2026-03-23, post EXP 3-7)
+================================
+
+Root cause of all TRM failures: NO USEFUL ERROR SIGNAL BETWEEN ACT STEPS.
+Self-correction is only possible when the rule is derivable from the test input alone.
+For rules requiring demos (color lookup, spatial transforms), recurrence spins.
+
+EXP 6 update: The primary failure is WEIGHT GENERALIZATION (24/40 puzzles), not
+embedding capacity. The model knows the rule but can't spatially generalize to the
+test grid. This confirms: in-context demos are the right fix. Not a larger embedding.
+
+EXP 7 update: TRM does NOT converge to fixed points. Correctly-solved puzzles have
+z_H traversing a "correct-answer manifold" with ongoing large changes (5-20 Frobenius).
+RSM (final-step loss) is still valid. Token-level ACT is cleaner for corruption.
+
+EXP 9 update (v2, corrected ablation): No sparse causal manifold. Top-50/512 dims
+= only 17% of activity. TWO ablation variants both show zero effect on all 40 puzzles:
+  Variant A (carry, steps 2-16 only): zero drop. Previous result.
+  Variant B (H_init+carry, all 16 steps including step 1): zero drop. New result.
+Top-50 dims causally unnecessary even from the start — 36 transformer passes per
+step derive the answer from the remaining 462 dims alone. Dim 68 = confused attractor.
+Every solved puzzle uses a unique dim pattern. No shared algorithm; pure memorization.
+
+SuRe note: SuRe v2-v9.2 was conceptually inspired by Coconut + Superposition but never
+properly implemented either. It was always single-hypothesis, single-state. The y state
+could technically move backwards in embedding space, but this is gradient-descent reversal,
+NOT search-tree backtracking. SuRe's failure pattern (fast convergence → plateau) = got
+locked in a basin with no escape mechanism. Not backtracking; the wrong abstraction.
+
+Target architecture (not yet built — TRM fully understood, now reading Coconut + Superposition):
+  The WHAT is clear (demos in-context + RSM training + token-level ACT). The HOW is not.
+  Key open questions before building:
+    Q1: How does recurrence actually do iterative work over demos? (training co-design required)
+    Q2: How to handle 3600-7200 token sequences at 7M params? (innovation or moderate scaling)
+    Q3: Is there a cheaper stepping stone (e.g., content-based embedding) to validate
+        the recurrence-with-rule-signal hypothesis before committing to full in-context?
+  Coconut + Superposition may inform Q1 and Q3.
+
+  TIER 1 — must have:
+  1. Demo pairs in-context: [demo_in_1|demo_out_1|...|test_in|???]
+     - Removes embedding shortcut → forces genuine recurrence
+     - Creates real cross-step error signal: compare prediction vs demo outputs
+     - Addresses root cause directly. Fixes A, B, C simultaneously.
+     CAVEAT: demos in-context is necessary but not sufficient for useful recurrence.
+     EXP 9 (independent recompute) + EXP 5 (step 1 does 96%) imply: without the right
+     training signal, a demos-in-context model may still one-shot solve at step 1 and
+     idle on steps 2-16. Tier 1 requires a co-designed training signal (see Tier 2).
+     SUCCESS CRITERION: after training, step curve must show genuine monotonic improvement
+     across steps — not another "step 1 peak" just with demos instead of embedding.
+     PARAMETER BUDGET: open design challenge — architecture and/or moderate scaling
+     needed for a model doing rule extraction + rule execution on 3600-7200 token seqs.
+
+  TIER 2 — high value, training-signal only (no arch change):
+  2. RSM final-step loss: loss only at step 16, not every step
+     - Model learns: don't degrade a correct step-1 answer
+     - Fixes Type 3 corruption (62c24649) and Type 4 regression (007bbfb7)
+     - No runtime constraint on forward pass (avoids SuRe plateau)
+
+  TIER 3 — interesting extensions:
+  3. Token-level ACT (Think-at-Hard style):
+     - Each output position independently decides when to halt
+     - Correct positions stop at step 1, hard tokens keep iterating
+     - Prevents recurrence from corrupting already-correct positions
+     - COMBINED with demos in context: uncertain positions can check consistency
+       against demo outputs → real constraint propagation with lookahead
+     - This combination = genuine reasoning, not pattern matching
+
+  NOT doing:
+  - Memory banks: z_H is already 916×D. Bottleneck is signal, not capacity.
+  - Runtime constraints on forward pass (SuRe did this → plateau)
+  - Copying Coconut/Superposition wholesale (untested for ARC/Sudoku/maze)
+
+Coconut + Superposition repos added to project (see autoresearch/ dir is separate).
+READ AFTER EXP 6+7. They are only tested on graph problems. Adapting for ARC
+requires non-trivial math. But: Coconut's continuous latent reasoning + Superposition's
+multi-hypothesis tracking are the theoretical grounding for the backtracking direction.
+
+autoresearch (Karpathy): agent modifies train.py, trains 5 min, checks metric, loops.
+Useful for PHASE 2 (fast architecture iteration). Requires 10-30 min training runs.
+Action needed: set up small-scale ARC training loop (5 puzzles × 200 aug, small model).
+NOT NOW — finish EXP 6-9 first.
+
+--- PRIORITY ORDER (updated 2026-03-23) ---
+
+Completed:
+  ✓ EXP 3: q_halt per-puzzle halt signal (results: analysis/results/exp3_act_eval/)
+  ✓ EXP 4: q_halt calibration precision/recall (results: analysis/results/exp4_halt_calibration/)
+  ✓ EXP 5: Step 0 baseline (results: analysis/results/exp5_step0_baseline/)
+  ✓ EXP 6: Demo vs test accuracy (results: analysis/results/exp6_demo_accuracy/)
+  ✓ EXP 7: z_H change magnitudes (results: analysis/results/exp7_zh_dynamics/)
+
+  Key verdict (EXP 3+4): q_halt is a stability detector, not correctness detector.
+  Key verdict (EXP 5): Recurrence is essentially idle — step 1 does 96% of the work.
+  Key verdict (EXP 6): Primary bottleneck = weight generalization (24/40), not embedding.
+                        Model DOES know the rule (can solve training grids) but weights
+                        fail to generalize spatially to test grids.
+  Key verdict (EXP 7): No fixed point convergence even for solved puzzles. z_H traverses
+                        a correct-answer manifold. Wrong cases: wrong fixed points or
+                        constant-amplitude limit cycles. No magnitude signal for corruption.
+
+  SYNTHESIS: All experiments converge on the same answer. The root cause is demo
+  isolation. Without demos in context, the weights must generalize from 5 training
+  examples per variant — fundamentally insufficient. Every other failure (wrong
+  attractors, dynamics instability, idle recurrence) is secondary.
+
+  ✓ EXP 8: Embedding ablation (results: analysis/results/exp8_embedding_ablation/)
+  Key verdict (EXP 8): 37/40 require correct embedding. Zero → trivial background attractor.
+  Wrong embedding = garbage (not wrong-rule transfer). 3/40 embedding-independent (weights
+  solve from input alone). Recurrence without rule signal slightly HURTS (avg Δtok=-0.01).
+
+  ✓ EXP 9 v2: Active manifold on ARC (results: analysis/results/exp9_active_manifold_v2/)
+  Key verdict (EXP 9 v2, corrected ablation): NO sparse causal manifold. Top-50/512 dims =
+  17.4% of activity. Two ablation variants both show zero effect on all 40 puzzles:
+  (A) carry-only ablation (steps 2-16): zero drop (prior result).
+  (B) H_init+carry ablation (all steps incl. step 1): zero drop (new confirmation).
+  Top-50 dims causally unnecessary from start — 36 transformer passes compute correct answer
+  from the remaining 462 dims alone. Dim 68 = confused attractor (~70% of unsolved puzzles).
+  Solved puzzles use idiosyncratic dims (memorization niches). No shared algorithm.
+
+ALL EXP 3-9 COMPLETE. Next: read Coconut + Superposition repos.
+
+Tier 3 — deeper dives, run after tier 1+2:
+  4. EXP 8: Embedding ablation ✓
+  5. EXP 9: Active manifold on ARC ✓
+
+All experiments use existing checkpoint: step_53806
+Script base: analysis/arc_step_curve.py (extend this, don't rewrite from scratch)
+
+================================
+COCONUT + SUPERPOSITION FINDINGS (2026-03-23)
+================================
+
+Repos read: coconut/ (Meta, arXiv:2412.06769) and super/ (NeurIPS 2025, arXiv:2505.12514).
+Same coconut.py in both. Different tasks: GSM8K/ProntoQA vs graph reachability (ProsQA).
+
+--- WHAT COCONUT ACTUALLY DOES (from code) ---
+
+Wraps any causal LM. Places <|latent|> tokens between question and answer in the sequence.
+For each latent token position: model runs a forward pass up to that position, takes the
+last hidden state of the token BEFORE the latent, and feeds it back directly as the
+embedding of that latent position (no argmax, no discretization).
+
+  inputs_embeds[latent_pos] = hidden_states[latent_pos - 1]
+
+This is the "continuous thought": a D-dim vector fed back as the next token's input.
+Gradients flow through it naturally. No special loss on latent positions.
+KV-cache reuse across multiple latent positions for efficiency.
+
+Format: [question | <start-latent> | <latent>*K | <end-latent> | remaining_text | answer]
+Loss: standard CE on remaining_text + answer tokens only.
+
+--- PROGRESSIVE TRAINING CURRICULUM (the critical mechanism) ---
+
+Stage 0: full text chain-of-thought (all reasoning steps visible as text)
+Stage 1: first reasoning step REPLACED by 1 latent token, rest remain as text
+Stage k: first k steps → k latent tokens, steps k+1...N remain as text
+Final stage: all steps → latent tokens, only answer text supervised
+
+The model is FORCED to use the latent tokens because the text is removed.
+At stage k, the model cannot solve the task without having compressed step 1...k
+into the latent vectors. Curriculum = structural constraint, not hope.
+epochs_per_stage controls dwell time at each stage.
+
+This IS the answer to the open question in this doc: "will the recurrence actually
+use the demos?" The curriculum removes that uncertainty by making the text unavailable.
+For ARC: stage 0 = full demos in text; stage k = first k demo pairs replaced by latents.
+The model MUST extract rule info into the latents because the text demos are gone.
+
+--- WHAT SUPERPOSITION ADDS (theoretical) ---
+
+Task: directed graph reachability. Format:
+  [edges | [Q] target neg_target [R] root | <latent>*(k-1) | node_at_hop_k]
+
+At training stage k: predict which node is reachable at exactly hop k from root.
+k-1 latent tokens encode the BFS state up to hop k-1.
+
+Theoretical result: 2-layer transformer with D latent steps solves graph reachability
+where D = graph diameter. Discrete CoT requires O(n²) steps (must choose one path = DFS).
+Continuous: each latent = superposition of ALL nodes in current BFS frontier simultaneously.
+No argmax = no commitment = parallel BFS = D steps suffice.
+
+Emergent finding: the superposition structure (latent = sum of frontier node embeddings)
+was NOT explicitly supervised — it emerged from training dynamics alone.
+
+For ARC: the superposition analogy is: each latent thinking step maintains a superposition
+of MULTIPLE rule hypotheses simultaneously derived from the demo pairs, rather than
+committing to a single hypothesis. Only at the final answer generation does the model
+"collapse" the superposition by applying the most consistent hypothesis to the test input.
+
+--- WHAT TRANSFERS TO OUR PROBLEM ---
+
+1. Progressive curriculum → solves the "idle recurrence" problem.
+   Structural solution: remove the text, force the model to use the latents.
+   For ARC: replace demo pairs with latent tokens stage by stage.
+
+2. Continuous thought mechanism → the right framing for thinking steps.
+   Instead of TRM's full-sequence iterative recompute (z_H/z_L over 916 tokens,
+   16 steps), consider: K latent positions appended after the test input.
+   Each latent = one thinking step that attends over all demos + test input.
+   Cheaper, cleaner gradient path, and more interpretable (K = depth of reasoning).
+
+3. Superposition → multi-hypothesis rule induction.
+   Latent vectors can simultaneously maintain multiple candidate transformation rules
+   during the thinking steps. No need to commit to one rule hypothesis early.
+   This is exactly what's needed for ambiguous demo sets (few demos, complex rule).
+
+--- WHAT DOES NOT TRANSFER ---
+
+1. Coconut is purely autoregressive (causal LM). TRM is bidirectional.
+   For ARC: you want the thinking steps to attend over all demos + test input freely.
+   Causal attention during the latent steps would prevent the latents from attending
+   back to demo grids after the test input. Need bidirectional over latents, or
+   rearrange so latents come before the test input (but then they can't see the test).
+   This is a non-trivial architecture difference.
+
+2. Coconut's latent = single D-dim vector at one position.
+   TRM's z_H = (916, D) — full-sequence state. Coconut's latent has lower capacity
+   for spatial grid problems. One D-dim vector can't explicitly represent "I have
+   processed every cell of this 30×30 grid." Full-sequence state can.
+   Possible middle ground: K latent positions, each attending over all 916 input
+   positions, output goes to the output grid. Each latent = one "thinking head" over
+   the full sequence.
+
+3. Graph BFS superposition doesn't cleanly map to ARC rule induction.
+   BFS has a natural discrete topology (nodes, edges). ARC rules are heterogeneous —
+   no graph structure to traverse. The analogy is conceptual ("maintain multiple
+   hypotheses") not mechanical ("do BFS").
+
+--- UPDATED ARCHITECTURE DIRECTION (post Coconut/Super read) ---
+
+The combination that nobody has built:
+  Bidirectional Coconut + TRM-style full-sequence latents + progressive curriculum
+  Format: [demo_in_1 | demo_out_1 | ... | demo_in_N | demo_out_N | test_in | <latent>*K | test_out]
+  - K latent positions attend bidirectionally over the full preceding sequence
+  - Each latent = one full transformer pass over all demos + test input
+  - Progressive curriculum: replace demo pairs with latent tokens stage by stage
+  - Final-step loss (RSM) on test_out only
+  - Token-level ACT on test_out positions for selective freezing
+  This is the target. Many open questions remain (see brainstorm below).
+
+================================
+ALL PROBLEMS + ALL QUESTIONS (brainstorm, 2026-03-23)
+================================
+
+Goal of this section: exhaustive list of every known problem with TRM, every open
+question (philosophical, architectural, methodological), framed through the lens of
+"what would a perfect model look like, and what's the gap?"
+
+--- PART 1: THE PERFECT MODEL ---
+
+A perfect model for ARC (and general in-context rule induction):
+  - Sees all demo pairs in context at inference time. No pre-training required per puzzle.
+  - Induces the transformation rule from the demos via continuous thinking steps.
+    Each thinking step refines the rule hypothesis, informed by ALL demos simultaneously.
+  - Applies the induced rule to the test input to produce the test output.
+  - Self-verifies: can check "does my predicted output agree with what the demos imply?"
+  - Has stable dynamics: once the correct answer is reached, the model stays there.
+    It doesn't overshoot or oscillate.
+  - Handles ambiguity: if demos are consistent with multiple rules, holds them all in
+    superposition and resolves via the test input.
+  - Is domain-agnostic: works for any in-context example-specified task (grids, strings,
+    numbers, logic, graphs) without 2D biases or task-specific encodings.
+  - Is parameter-efficient: doesn't need LLM scale for small structured tasks.
+  - Is computationally adaptive: harder puzzles get more thinking steps; easy ones halt.
+  - Zero-shot to new puzzle types: rule induction from demos, not weight memorization.
+
+Every gap between TRM and this perfect model is a problem to fix.
+
+--- PART 2: ALL TRM PROBLEMS AND WHY EACH ONE IS WHAT IT IS ---
+
+PROBLEM 1: DEMO ISOLATION (ROOT CAUSE — ARCHITECTURAL CEILING)
+  What it is: TRM never sees demo pairs at inference time. The rule is encoded in a
+  puzzle embedding (lookup table), trained offline per puzzle variant.
+  Why it's the ROOT and not secondary:
+    - It is the upstream cause of every other failure. Remove this one thing, and
+      every downstream failure changes character or disappears.
+    - EXP 6 proof: 24/40 failures = weight generalization (model CAN apply rule to
+      training grids, fails on test). This failure is entirely because the model has
+      to rely on weight-memorized spatial patterns from 5 training grids. With demos
+      in context, the model can spatially compare test input to demo inputs directly —
+      no weight generalization required.
+    - EXP 5 proof: recurrence is idle because there is no error signal between steps.
+      The only thing in the recurrence at step 2 is z_H + the SAME test input grid.
+      No demos = nothing new to compare against. With demos in context, the model has
+      demo outputs as a reference signal at every step.
+    - EXP 3/4 proof: q_halt cannot self-verify because z_H[:, 0] has no access to
+      ground truth. Without demos, the model cannot check "is my output consistent with
+      what the demos imply?" With demos, this comparison is possible via attention.
+    - EXP 8 proof: 37/40 puzzles require the correct embedding. The embedding IS the
+      rule. In-context demos replace the embedding with actual rule-encoding content
+      in the sequence.
+  What it is NOT:
+    - Not a training scale issue. The full 45% TRM has the same ceiling.
+    - Not a capacity issue. Adding more embedding dims doesn't help (the rule has to
+      be trained into the embedding per augment, not derived from demos).
+
+PROBLEM 2: WEIGHT GENERALIZATION FAILURE (60% OF FAILURES, SECONDARY)
+  What it is: Model solves training demo grids (knows the rule) but fails on the test
+  grid (different spatial config). Weights memorized "how to apply rule to these 5 grids"
+  not the general rule.
+  Why it's SECONDARY (not root):
+    - It is a consequence of demo isolation. With only 5 training examples per puzzle
+      variant, generalization from weights alone is statistically impossible for
+      complex spatial rules. The model doesn't have enough data to learn general
+      spatial transformation; it overfits the 5 training configs.
+    - With demos in context, this failure mode changes completely: the model no longer
+      needs weights to encode spatial patterns. It can attend to demo inputs + demo
+      outputs directly and perform spatial comparison between test input and demo inputs.
+      The weight generalization problem becomes a context-comparison problem.
+    - EXP 6: 10 puzzles with demo=100%, test=0%. Weights perfectly memorized training
+      grids but can't generalize. This is the strongest evidence it's weight overfitting
+      from too few examples, not a fundamental rule-complexity limit.
+  Why it's a real problem even secondary:
+    - Even with demos in context, the weights still need to do rule application.
+      If rule application requires generalizing over spatial configs not seen in demos,
+      the model may still fail. But with more demo pairs in context (3-8 per puzzle),
+      the spatial coverage is much better than 5 training examples from the weights.
+
+PROBLEM 3: RULE REPRESENTATION FAILURE (22% OF FAILURES, SECONDARY)
+  What it is: The puzzle embedding literally cannot encode the transformation rule.
+  The embedding is a fixed-size vector (puzzle_emb_ndim dims, reshaped to 16 tokens).
+  For rules like color permutation lookup tables or fractal tiling, the rule complexity
+  exceeds what the embedding can represent.
+  Why it's SECONDARY:
+    - The embedding constraint is a consequence of demo isolation. The only channel for
+      rule information is the embedding. In-context demos replace this channel with
+      actual demo pairs — the capacity constraint shifts from embedding_size to
+      model_depth × context_length. A transformer can represent far more complex rules
+      via attention over demos than a fixed embedding vector can encode.
+    - 0d3d703e (color lookup): 8 color pairs, each needing to be stored in the embedding.
+      The embedding vector doesn't have the right inductive bias for lookup tables.
+      In-context, the model can literally read the color pairs from the demo pairs.
+    - 007bbfb7 (fractal): the recursive rule requires two non-adjacent input cells to
+      determine each output cell. The embedding can't encode this spatial relationship
+      completely. In-context, the model can attend to both cells simultaneously.
+  Why it's a real problem even secondary:
+    - Even with demos in context, the model's weights must learn how to do lookup-table
+      reading, fractal construction, etc. from context. These are complex computations.
+      The capacity constraint shifts but doesn't disappear — it becomes "is the model
+      deep enough to do this reasoning in K latent steps?"
+
+PROBLEM 4: DYNAMICS INSTABILITY — NON-CONTRACTIVE MAP (STRUCTURAL, SECONDARY)
+  What it is: The z_H ↔ z_L recurrence has no convergence guarantee. Correctly-solved
+  puzzles traverse a "correct manifold" without settling. Wrong cases: wrong fixed points
+  (0d3d703e base), limit cycles (0d3d703e aug), corruption (62c24649).
+  Why it's SECONDARY:
+    - Only affects puzzles where the answer is already reachable (2-4 puzzles in our 40).
+      For 34/40 puzzles, the answer is never reached at all — dynamics instability is
+      irrelevant if you never find the answer in the first place.
+    - With demos in context + RSM training: the model would have a real error signal
+      (compare prediction against demo outputs). Wrong states are no longer equally
+      stable — the demo outputs provide a gradient toward correct states at every step.
+      This changes the energy landscape fundamentally.
+  Why it's a real problem even secondary:
+    - For the puzzles where the answer IS reachable (62c24649, 007bbfb7), instability
+      costs solutions. The dynamics need to hold the correct answer once found.
+    - RSM training (final-step loss + stochastic scheduling) is the targeted fix:
+      trains "be correct from any starting step" → naturally shapes an energy landscape
+      where correct answers are attractors. No explicit contraction loss needed.
+    - This is structural to TRM: gradient-truncated H_cycle training teaches "make
+      progress" but not "stay." RSM teaches "be there" from any step.
+
+PROBLEM 5: RECURRENCE IS IDLE — STEP 1 DOES 96% OF WORK (STRUCTURAL, SECONDARY)
+  What it is: One ACT step (36 transformer passes) does almost all the work.
+  Steps 2-16 (each also 36 passes) add ~1.5 pp total. Recurrence is not iteratively
+  refining; it's repeatedly recomputing from the same embedding + input.
+  Why it's SECONDARY:
+    - The recurrence IS idle because there's nothing new to look at between steps.
+      Step 2 has: z_H (step-1 answer) + the SAME test input. No demos, no reference,
+      no error signal. The recurrence spins because it has nothing to correct against.
+    - This is the same root: demo isolation. With demos in context, the recurrence
+      would have demo outputs to compare against at each step.
+    - EXP 5 showed: 4258a5f9 (ring detection) is the ONLY puzzle where recurrence
+      helps, and it's because the RULE IS DERIVABLE FROM THE TEST INPUT ALONE (you can
+      check if your predicted ring is consistent with the test grid without needing demos).
+      For all other puzzles, the rule requires demos that aren't in the sequence.
+  Why it's a real problem even secondary:
+    - Even with demos in context, the recurrence may still be idle if the training
+      signal doesn't force multi-step use. This is the open question addressed by
+      the progressive curriculum (Coconut): structurally remove the text demos to
+      force multi-step latent use.
+
+PROBLEM 6: q_HALT IS A STABILITY DETECTOR, NOT A CORRECTNESS DETECTOR (SECONDARY)
+  What it is: q_halt fires when z_H is stable (not changing much), not when z_H is
+  correct. Wrong attractors are equally stable → q_halt fires confidently on wrong states.
+  Why it's SECONDARY:
+    - q_halt cannot detect correctness without access to ground truth. The input to
+      q_halt is z_H[:, 0] — the current state at one position. With no demos in the
+      sequence, there's nothing to compare the current prediction against. The model
+      literally cannot know if it's right or wrong.
+    - With demos in context, q_halt could attend to both the predicted output AND the
+      demo outputs. A model that can compare "does my prediction generalize from the
+      demo pairs?" has the ingredients for genuine correctness detection.
+    - 62c24649 inverse predictor (AUROC=0.308): q_halt becomes MORE confident as
+      accuracy drops — it's tracking stability, which goes up as the model settles
+      into a wrong attractor. This is not a calibration problem; it's a fundamental
+      limitation of what's accessible to q_halt.
+
+PROBLEM 7: HIGH EMBEDDING LR STARVES WEIGHT LEARNING (TRAINING DYNAMICS)
+  What it is: puzzle_emb_lr = 1e-2, main lr = 1e-4. Embeddings train 100× faster.
+  Embeddings memorize the rule quickly → model weights see a "solved" embedding signal
+  at every step → weights never learn deep spatial transformation rules → only learn
+  to decode already-correct embedding signals.
+  Why this matters:
+    - The weights could in principle learn generalizable spatial transformations if
+      trained with harder signal (embedding can't shortcut the answer). But the 100×
+      lr differential means embeddings always get there first.
+    - Evidence: aug mode peaks at step 1 (embedding fully trained = direct answer),
+      base mode peaks at step 4 (embedding less trained = recurrence compensates).
+      The better-trained the embedding, the more the weights are bypassed.
+    - For 3/40 embedding-independent puzzles: weights DO learn the full transformation
+      (no embedding needed). This is what the weights could do for ALL puzzles if the
+      embedding shortcut weren't available.
+  Why it's secondary (not root):
+    - Even if you reduced the embedding lr, the weights would need MORE training data
+      per puzzle variant to generalize. With only 5 training examples per variant,
+      generalizable weights are statistically impossible regardless of lr schedule.
+    - The real fix is in-context demos, which removes the embedding shortcut entirely.
+      Once demos are in-context, there's no embedding to over-train.
+
+PROBLEM 8: NO SHARED COMPUTATIONAL ALGORITHM — PURE MEMORIZATION NICHES (EXP 9)
+  What it is: Each solved puzzle occupies its own unique set of hidden dimensions
+  (memorization niche). There is no shared algorithm — each puzzle's solution is
+  encoded in a different part of the weight space. Unsolved puzzles all cluster on
+  dim 68 (the "confused attractor") — a shared default failure mode.
+  Why this matters:
+    - A generalizable reasoner would show: different puzzles using THE SAME computational
+      substrate (same dims, same circuit) to do rule application, just with different
+      rule content. TRM shows the opposite: each puzzle is solved by a dedicated weight
+      circuit, not a general-purpose algorithm.
+    - This means TRM is not learning "how to do ARC" — it's learning "how to do puzzle X,
+      how to do puzzle Y, etc." independently. This can't generalize to new puzzles.
+    - EXP 9 confirmed: no sparse manifold, distributed activity, zero causal effect of
+      active dims. TRM is a memorization machine, not a reasoning machine.
+  Why it's secondary:
+    - This is a consequence of the embedding-mediated training. Each embedding has its
+      own signal, so each puzzle trains its own weight circuit. With in-context demos
+      and no per-puzzle embedding, the model is forced to use ONE algorithm (attending
+      to demos) for all puzzles.
+
+PROBLEM 9: ACT DISABLED AT EVAL (OPERATIONAL, SECONDARY)
+  What it is: halt_steps=16 always at eval. The model runs past its own confidence peak.
+  No early stopping even when q_halt fires. Every example runs 576 transformer passes
+  regardless of difficulty.
+  Why it's secondary:
+    - For easy puzzles (Type 1, solved at step 1), 15 extra rounds of 36 passes each
+      are wasted compute. More importantly, these extra steps can corrupt correct answers
+      (62c24649, 007bbfb7).
+    - But: enabling ACT at eval would HURT 4258a5f9 (halts at step 1 before convergence
+      at step 4). The ACT signal is not calibrated enough to be safely used.
+    - Token-level ACT is the right solution: per-position halting freezes correct tokens
+      after step 1, lets uncertain ones keep iterating. This requires the q_halt mechanism
+      to be per-token, not per-sequence.
+
+PROBLEM 10: SINGLE HYPOTHESIS — NO BACKTRACKING (PHILOSOPHICAL)
+  What it is: TRM holds exactly one z_H state at a time. There is no mechanism to
+  explore multiple rule hypotheses, backtrack from a wrong state, or maintain
+  multiple simultaneous candidate answers.
+  Why this matters for ARC:
+    - Some ARC puzzles are ambiguous given only 1-2 demos. The correct rule may not
+      be uniquely determined until the 3rd or 4th demo pair is processed. A single-
+      hypothesis model commits early and gets stuck if the first hypothesis is wrong.
+    - Superposition (Coconut over graphs) showed: maintaining multiple simultaneous
+      hypotheses in continuous latent space gives exponential speedup over discrete
+      single-path reasoning. For ARC rule induction, the same applies.
+  Why it's secondary:
+    - Currently academic because TRM can't even do single-hypothesis rule induction.
+      Multi-hypothesis requires in-context demos as a prerequisite.
+    - But: this is a real ceiling for any in-context architecture — if the model
+      only maintains one rule hypothesis, it may fail on ambiguous demo sets.
+
+--- PART 3: OPEN QUESTIONS ---
+
+PHILOSOPHICAL QUESTIONS (no clear answer):
+
+  Q1: Is pure autocomplete sufficient for combinatorial reasoning?
+  ARC outputs have 900 tokens × 10 possible colors = 10^900 possible outputs. The model
+  must predict all 900 tokens jointly. A pure autocomplete (token-by-token left-to-right)
+  model must produce the correct output without any explicit constraint satisfaction.
+  For rules like "every cell's color = f(its neighbors)," autocomplete naturally handles
+  this (causal). For rules like "the output has 3-fold rotational symmetry," autocomplete
+  must enforce this implicitly (later tokens must be consistent with earlier ones).
+  Is this achievable without explicit constraint propagation? Unknown.
+
+  Q2: Is there a fundamental complexity floor below which no model can generalize on ARC?
+  ARC-AGI-1 is saturated by LLMs (90%+). ARC-AGI-2 is hard (best 85% with massive cost).
+  ARC-AGI-3 is interactive. Does pure in-context rule induction work at all scales, or
+  does ARC-AGI-2/3 require something qualitatively different (search, program synthesis)?
+
+  Q3: Are rule induction and rule application separable?
+  Can a single recurrence simultaneously do "what is the rule?" and "apply the rule to
+  the test input" in the same continuous thinking steps? Or do these naturally separate
+  into two phases? If separable, architecture should reflect this (e.g., two-stage:
+  rule extraction over demos, then rule application over test input). If not separable,
+  a single recurrence over the full sequence may be the right approach.
+
+  Q4: What is the right "unit of reasoning" for a grid task?
+  Token level (one color), cell level (one grid position), row level, patch level, or
+  full grid level? Current: token-level recurrence over all 900 positions. The
+  superposition argument says: one latent thinking step = one full BFS step over the
+  whole frontier. For ARC: one latent thinking step = one full pass over all demo grids?
+  Or one latent thinking step per demo pair? The granularity choice affects everything.
+
+  Q5: Can a small model (7-50M params) do genuine rule induction, or does this require
+  LLM scale?
+  Field evidence: ARC-AGI-1 saturated by large LLMs but NOT by small trained models
+  (TRM 7M = 45%, Gemini/GPT-4 = 90%+). However: LLMs may be using contamination/
+  memorization. Pure in-context rule induction on novel ARC-like tasks (ARC-AGI-2/3)
+  remains unsolved by LLMs. Small trained models may have an advantage in systematic
+  generalization if trained correctly. Unknown.
+
+ARCHITECTURAL QUESTIONS (need to be answered before building):
+
+  Q6: Bidirectional or autoregressive?
+  TRM: bidirectional. Coconut: causal. For ARC, we want the thinking steps to attend
+  freely over all demos + test input. Causal attention during thinking steps prevents
+  attending back to demos if they appear earlier in the sequence. Options:
+  (a) Bidirectional attention over the full sequence (TRM style) — allows free attention
+      but requires padding to handle variable-length demo sets.
+  (b) Causal, but put latent thinking tokens BEFORE the test output — demos come first,
+      then test input, then latent tokens, then test output. Each latent attends causally
+      over all previous tokens including demos.
+  (c) Two-pass: read demos bidirectionally → compress to K latent vectors → run
+      autoregressive decoding over the test output conditioned on K latent vectors.
+  (b) may be the right balance: standard causal LM training, demos visible to latents.
+
+  Q7: Full-sequence latent state or single-position continuous thought?
+  TRM's z_H = (916, D): one hidden vector per sequence position. Each ACT step updates
+  all 916 positions. This is expensive but captures spatial structure at every position.
+  Coconut's latent: a single D-dim vector at one sequence position. K latent tokens =
+  K vectors, each D-dim. Cheaper but each latent has only a single vector to encode
+  the full grid state.
+  For ARC (900-token grids), K single-position latents may not have enough capacity
+  to encode the full grid transformation state. But K × (900 full-seq updates) is
+  back to TRM-level cost.
+  Possible middle: K latent positions, each attending over all 916 input positions,
+  but the latent positions themselves are short (K << 916). This gives K "global
+  thinking heads" over the full sequence, each a D-dim vector. More capacity than
+  K single-position scalars, cheaper than K full-sequence updates.
+
+  Q8: How should positional encoding work across multiple grids?
+  Current TRM: RoPE over 916 tokens (16 emb + 900 grid). For in-context format:
+  [demo_in_1(900) | demo_out_1(900) | ... | test_in(900) | latents(K) | test_out(900)]
+  Total: 4-8 grids × 900 = 3600-7200 tokens + K latents + test_out.
+  RoPE over the whole sequence treats all positions as linear. But spatial structure
+  within each grid is 2D (30×30). Options:
+  (a) Flat RoPE over all tokens (current approach, domain-agnostic). May lose 2D structure.
+  (b) 2D RoPE within each grid, 1D RoPE across grids. Breaks domain-agnostic property.
+  (c) No positional encoding (NoPE) — let the model learn relative positions via attention.
+  This is a real design choice that affects whether the model can generalize to different
+  grid sizes.
+
+  Q9: Should demo pairs have explicit alignment structure in the sequence?
+  Option A: concatenate grids flat: [in1 | out1 | in2 | out2 | ... | test_in | latents | ???]
+  Option B: add separator tokens between pairs: [in1 | SEP | out1 | SEP | in2 | ...]
+  Option C: encode each demo as a (input, output) tuple with explicit pair markers.
+  Alignment matters because the model needs to associate in_k with out_k to infer the rule.
+  Without explicit pair structure, the model must learn this from position alone.
+
+  Q10: Is token-level ACT (Think-at-Hard style) compatible with continuous latents?
+  Token-level ACT: each output position has its own halt signal. Correct positions freeze
+  after step 1; uncertain positions keep iterating.
+  With continuous latents (K latent steps total), "token-level ACT" would mean:
+  for each output position, run latent steps until that position's confidence exceeds
+  a threshold, then freeze it. Remaining positions keep running.
+  This is computationally complex (different positions running for different K).
+  Simpler approximation: K fixed latent steps + confidence mask → keep only uncertain
+  positions' gradients in the loss. Unclear if full token-level ACT is necessary or
+  if RSM training + fixed K is sufficient.
+
+  Q11: How should the model handle variable numbers of demo pairs?
+  ARC puzzles have 2-8 demo pairs. The sequence length varies. Options:
+  (a) Pad to max demo pairs (wasteful, variable-length sequences).
+  (b) Use attention masking to handle variable-length contexts.
+  (c) Encode each demo pair independently then aggregate (content-based embedding hybrid).
+  (b) is the standard approach but requires careful implementation to avoid
+  attention leaking from padding positions.
+
+METHODOLOGICAL QUESTIONS (need to be answered for training):
+
+  Q12: How do you prevent demo-copying?
+  With demos in-context, the model could "cheat" by attending to the most similar demo
+  output and copying it (if the test input is identical or near-identical to a demo input).
+  For ARC augmentation, the test input is NOT identical to demo inputs (different spatial
+  config). But if augmentation is too similar, this risk is real.
+  How to prevent: train with shuffled demo orderings, use diverse augmentations, possibly
+  add a "demo dropout" during training (randomly mask demo pairs to force genuine rule
+  induction rather than copying).
+
+  Q13: What is the right progressive curriculum for ARC?
+  Coconut replaces reasoning STEPS with latents. For ARC, the "steps" are demo pairs.
+  Stage 0: all demo pairs as text tokens. Stage k: first k demo pairs → k*L latent tokens
+  (L = number of latents per demo pair). Final stage: all demos in latents.
+  Questions:
+  - How many latent tokens per demo pair? (1? 2? grid_length/K?)
+  - Does the ordering of replacement matter? (easiest demos first? random?)
+  - Should you reset the optimizer between stages? (Coconut allows this)
+  - What is the right epochs_per_stage? Too few = model hasn't converged; too many = overfit.
+
+  Q14: Pre-training or train from scratch?
+  Coconut starts from a CoT-SFT model (pre-trained on text reasoning) to initialize
+  stage 0. For ARC: there's no obvious "text CoT" equivalent for grids.
+  Option A: train from scratch on stage 0 (demos + test in sequence, no latents).
+  Option B: pre-train on Sudoku/Maze (existing TRM training) then fine-tune on ARC.
+  Option C: pre-train on synthetic ARC-like tasks (program synthesis over grid transforms)
+  then fine-tune on actual ARC.
+  Pre-training helps if the domain is similar; hurts if the representation is too different.
+
+  Q15: How to evaluate whether recurrence is genuinely useful?
+  After training, run the step curve experiment (EXP 1/2 equivalent):
+  If step 1 is still 96% and steps 2-K add nothing → recurrence is still idle.
+  Target: monotonic improvement across latent steps, OR per-step error analysis showing
+  each latent step fixing specific errors from the previous step.
+  This is the ground truth metric for whether the architecture is working.
+  Secondary: probing the latent vectors — do they encode rule-consistent information?
+  Do different demo pairs "contribute" to different latent dims? (analogous to EXP 9
+  but for the new architecture)
+
+  Q16: What is the right loss formulation?
+  Option A: CE on test output tokens only (no loss on demo outputs — they're in context).
+  Option B: CE on all output tokens (demo outputs + test output). More supervised signal.
+  Option C: RSM stochastic scheduling — sample random K for the loss step. Forces every
+  latent count K to produce correct output. Prevents step-1-solve.
+  Recommendation: Option C (RSM scheduling) + Option A (only test output supervised).
+  Reasoning: demo outputs are given inputs, not predictions — no point supervising them.
+  RSM scheduling forces multi-step use without deep supervision per step.
+
+  Q17: What is the right training data at what scale?
+  Current: 40 ARC puzzles × 1000 augments. Too few for in-context rule induction — the
+  model needs to learn that demos → rule → test output, not memorize per-puzzle solutions.
+  For in-context to generalize: needs hundreds of diverse puzzle types with diverse rules.
+  The 40-puzzle intensive training is appropriate for ablation and validation but
+  in-context architecture may need full ARC training set (400 puzzles) or synthetic data.
+  Open question: does in-context rule induction need as many augments per puzzle?
+  Hypothesis: with demos providing rule signal, fewer augments needed per puzzle, but
+  more diverse puzzle types needed.
+
+--- PART 4: WHAT TO BUILD (FRAMING, NOT ARCHITECTURE) ---
+
+The above problems and questions converge on a clear sequence of things that need to be
+resolved before a working architecture can be built:
+
+MUST RESOLVE FIRST (blocking everything else):
+  1. Can a small bidirectional transformer learn to do rule induction from demos in
+     context, with K continuous latent thinking steps? Even a toy version of this?
+     Build a minimal proof-of-concept on a tiny synthetic task before ARC.
+
+  2. Does the progressive curriculum (Coconut-style, replacing demos with latents)
+     actually force genuine multi-step use? Or does the model find another shortcut?
+     This needs to be verified empirically.
+
+  3. What sequence format works? (Q6, Q9) Need to settle:
+     - Causal or bidirectional for latent steps
+     - How to encode demo pair structure
+     - How to handle variable demo counts
+
+MUST ANSWER EMPIRICALLY (needs a small training run):
+  4. Does in-context + K latents actually improve step curve vs step 1?
+  5. What K (number of latent steps) is needed for ARC-complexity rules?
+  6. Does RSM scheduling prevent the step-1-solve without curriculum?
+     (RSM alone might be sufficient without progressive curriculum)
+
+CAN DEFER (interesting but not blocking):
+  7. Token-level ACT — only needed if fixed-K + RSM doesn't solve corruption.
+  8. Parameter budget — solve the architecture first, scale if needed.
+  9. Multi-hypothesis / superposition — only needed if single-hypothesis in-context fails.
+
+--- PART 5: ALTERNATIVE PARADIGM — DIFFUSION, AUTOREGRESSIVE, OR BOTH ---
+
+TRM is neither fully autoregressive (causal left-to-right generation) nor diffusion.
+It's bidirectional + recurrent. Now worth asking: should we go further in either direction?
+
+OPTION A: PURE AUTOREGRESSIVE (Coconut-style causal LM)
+  What it means: standard left-to-right generation. Demos in sequence, then latent tokens,
+  then test output generated token by token.
+  Advantages:
+  - Clean training (standard language model CE loss).
+  - KV-cache at inference (efficient).
+  - Progressive curriculum maps cleanly (Coconut's approach).
+  - No batching issues (variable-length demos handled naturally).
+  - Well-understood optimization landscape.
+  Disadvantages:
+  - Causal attention during output generation: token at position i can only attend to
+    tokens 0...i-1. For ARC, output token at position (15, 5) can't "see" the output
+    at position (15, 6) when generating (15, 5). But the true rule often requires
+    seeing the full output jointly (e.g., symmetry, tiling rules).
+  - Output token order is arbitrary (30×30 grid flattened). Early tokens condition later
+    ones, but the rule may not have a natural left-to-right order.
+  - May need many latent tokens (K per row or K per demo pair) to handle spatial rules.
+
+OPTION B: DIFFUSION OVER OUTPUT GRID
+  What it means: instead of generating output tokens left-to-right, start with a noisy
+  output grid and iteratively denoise it. The model sees: demos + test input + noisy
+  test output → predict clean test output (or noise to subtract).
+  Advantages:
+  - ALL output tokens are updated simultaneously at each denoising step. No left-to-right
+    ordering bias. Symmetric rules (rotational symmetry, tiling) are naturally handled.
+  - Each denoising step is like one ACT step in TRM — iterative refinement of the output.
+    But now the refinement has a clear objective (remove noise) rather than arbitrary
+    z_H dynamics.
+  - Bidirectional attention over the full output at each step → can enforce global
+    consistency (symmetry, repetition) that autoregressive cannot.
+  - Natural multi-step: K denoising steps = K rounds of "look at whole output, refine."
+  - Discrete diffusion (D3PM, MDLM, etc.) works over categorical tokens (colors 0-9).
+    Each step: predict the clean token at each position given the noisy state.
+  Disadvantages:
+  - Training is more complex (noise schedule, ELBO or simplified diffusion loss).
+  - No KV-cache benefit (every step re-processes the full sequence).
+  - Discrete diffusion is less mature than continuous diffusion.
+  - How do you condition on demos? The demo pairs need to be in the context, and the
+    diffusion process runs over the TEST OUTPUT only (not the demos). This requires a
+    clean conditioning mechanism.
+  - Inference is slower (K full forward passes, each over the full sequence with demos).
+    For K=16 and full demo context (3600 tokens), this is expensive.
+  Connection to TRM: TRM's recurrence IS roughly diffusion-like already. z_H is the
+  "denoised" state; z_L is the "update signal." But without a noise schedule, the
+  dynamics have no convergence guarantee. Explicit diffusion provides that guarantee.
+
+OPTION C: HYBRID — RECURRENT DIFFUSION (RDM or similar)
+  What it means: use a discrete diffusion process for the output grid, but with a
+  recurrent latent state (Coconut-style) for the rule induction over demos.
+  Two-stage:
+    Stage 1: K latent tokens attend over demos → compress rule into K latent vectors.
+    Stage 2: Conditional discrete diffusion over test output, conditioned on K latents.
+  The latent stage does rule induction (what is the transformation rule?).
+  The diffusion stage does rule application (apply rule to test input jointly).
+  Advantages:
+  - Rule induction (latent stage) benefits from bidirectional attention over all demos.
+  - Rule application (diffusion stage) benefits from joint update of all output tokens.
+  - Each stage can be trained separately: first train the rule induction, then the
+    diffusion stage, then jointly.
+  Disadvantages:
+  - Complex. Two separate mechanisms to get right.
+  - Training signal needs careful design (how does diffusion loss flow through to
+    the latent rule encoder?).
+  - Two sets of hyperparameters (K for latents, T for diffusion steps).
+  - Unknown if the bottleneck (latent → conditional denoiser) is achievable at small param count.
+
+OPTION D: MASKED DIFFUSION (MDM) OVER THE FULL SEQUENCE
+  What it means: train a masked language model (like BERT/MDLM) over the full ARC sequence.
+  At inference: mask the test output tokens, then iteratively unmask them.
+  The model sees: demos + test input + masked test output → predict masked tokens.
+  Related to: ARC-style "fill in the blank" — this is exactly the structure.
+  Advantages:
+  - The model is ALREADY trained as a bidirectional model (sees full sequence including
+    test output position during training). This directly captures "what token should
+    go here given everything else?"
+  - Iterative unmasking = natural multi-step with explicit progress (fewer masked tokens
+    = more complete output).
+  - Confidence-ordered unmasking: unmask the most confident tokens first
+    (argmax unmasking / Maskgit-style). This is a natural form of "easy tokens first."
+  Disadvantages:
+  - Training requires masked sequences — need to mask the test output but not the demos.
+  - Maskgit-style unmasking at inference requires forward passes proportional to the
+    number of unique confidence thresholds = potentially many passes.
+  - Does not have the "iterative rule refinement" property of recurrence or diffusion.
+    Each unmasking step is one full forward pass, not iterative refinement.
+
+CURRENT STANCE:
+  TRM is roughly recurrent diffusion without an explicit noise schedule (OPTION C minus
+  the diffusion formalism). The question is: does making the diffusion explicit help?
+
+  Hypothesis: Yes, for rule APPLICATION. Discrete diffusion over the output grid gives
+  TRM's recurrence what it's missing — a convergence guarantee and a symmetric update
+  rule. All output tokens updated jointly each step → global consistency.
+
+  For rule INDUCTION: continuous latent thoughts (Coconut-style) over the demo context.
+  The two stages map cleanly: INDUCE (latents over demos) → APPLY (diffusion over output).
+
+  The pure autoregressive option (A) is simpler to implement and validate first.
+  Diffusion (B/C/D) is the correct direction for rule application but adds complexity.
+  Recommended order: validate in-context rule induction with autoregressive first,
+  then upgrade the output generation to diffusion if autoregressive shows a ceiling.
+
+--- QUESTIONS FOR THE USER (open decisions) ---
+
+  QU1: Training objective priority.
+  RSM stochastic scheduling (random K for loss) vs progressive curriculum (Coconut).
+  RSM alone may be simpler but weaker. Curriculum is stronger but more engineering.
+  Which to try first? Can try both on the same architecture — they're orthogonal.
+  Your call: do you want to start with the simplest possible change (RSM on current TRM)
+  to test the training-signal hypothesis, before building the full in-context architecture?
+
+  QU2: Stepping stone architecture.
+  Content-based embedding (Idea B in this doc): small encoder over demo pairs → embedding.
+  Same TRM recurrence, just replace the lookup table with a learned encoder.
+  This is cheaper than full in-context (no long sequences) and tests whether a richer
+  rule signal helps the recurrence.
+  Or: go straight to full in-context demos?
+  Trade-off: stepping stone validates the hypothesis cheaply but adds a dead-end experiment.
+  Full in-context is the right architecture but harder to build.
+
+  QU3: Diffusion or not?
+  The hybrid recurrent+diffusion direction is intellectually compelling but complex.
+  Do you want to pursue it now (higher potential ceiling, more novelty) or defer it
+  until the simpler in-context recurrent architecture is validated?
+
+  QU4: Scale.
+  7M params may be tight for full in-context on 3600-7200 token sequences.
+  Are you willing to go to 50-100M params if needed? Or is 7M a hard constraint?
+  This affects which architecture choices are feasible.
+
+  QU5: Evaluation target.
+  40-puzzle intensive training is great for ablations but may not be enough for
+  in-context rule induction (model needs to see many puzzle TYPES to learn rule induction,
+  not just many augments of 40 puzzles).
+  Are you willing to scale to the full 400-puzzle ARC training set for the new architecture?
+  Or validate on the 40-puzzle setting first?
+
+================================
+FINAL PLAN — MASTER CHECKLIST (2026-03-23)
+================================
+
+Goal: build a small, efficient, architecture that solves ARC-AGI-1 and ARC-AGI-2 well.
+Not targeting a paper. Not TRM-compatible. New architecture from first principles.
+Key insight driving everything: TRM is a nearest-neighbor retrieval machine in embedding
+space, not a reasoner. The new model must do genuine in-context rule induction.
+
+--- DECISIONS LOCKED ---
+
+  Architecture: fully depart from TRM. Bidirectional transformer with K continuous
+  latent THINK tokens. Progressive curriculum (Coconut-style, adapted for evidence
+  compression). Masked parallel output prediction (MaskGIT-style).
+  No per-puzzle embeddings. No lookup table. No embedding LR tricks.
+  Training signal: RSM stochastic scheduling (applied in final curriculum stage).
+  Output: masked parallel prediction v1; discrete diffusion v2 if needed.
+  Scale: start 7M → go to 50-100M if needed. No hard constraint on params.
+  Eval target: full 400-puzzle ARC training set for new architecture.
+  Evaluation that matters: train on N puzzles, eval on M UNSEEN puzzles (zero-shot).
+  Even 10-20% on unseen = qualitative breakthrough over TRM (0%).
+
+--- IMMEDIATE (before any training, 1-2 days) ---
+
+  [x] DATA AUDIT — COMPLETE (2026-03-23)
+      Current TRM: all grids padded to 30×30 = 900 tokens. Mean per-puzzle = ~3841 tokens.
+
+      Actual ARC grid sizes (40-puzzle set):
+        Input  (test):  min=6,  max=702, mean=143, median=91 tokens
+        Output (test):  min=4,  max=570, mean=103, median=81 tokens
+        Demo inputs:    min=4,  max=621, mean=105, median=81 tokens
+        Demo outputs:   min=3,  max=306, mean=77,  median=76 tokens
+        Demo pairs per puzzle: 2-5 (mean 3.2)
+
+      New architecture sequence lengths (demos + test_in + test_out + K=16 THINK):
+        Min=106, Max=3268, Mean=854, Median=744 tokens
+        P90=1706, P95=2354
+        5.2x shorter than TRM's per-puzzle representation
+
+      Key result: NO LONG-CONTEXT ENGINEERING NEEDED.
+        - 90% of puzzles fit in 2K context window
+        - 100% fit in 4K context window
+        - Only 2 outliers: 57aa92db (3268 tokens), eb5a1d5d (2515 tokens) — both large grids
+        - Standard flash attention, 4K window: handles all 40 puzzles trivially
+
+      Only 0 padding = background color (color 0 = black), NOT positional padding.
+      Inputs/labels are 95.7%/97.9% zero (sparse grids with lots of background).
+      New format uses actual grid dimensions → drops this wasted padding entirely.
+
+  [x] DATA AUDIT: ARC-AGI-2 — COMPLETE (2026-03-23)
+      Dataset: data/arc2concept-aug-1000 (training2 + evaluation2 + concept subsets)
+      Total base puzzles: 1280. Identifiers (with augments): 1,191,730.
+      test_puzzles.json has 120 puzzles (the base/unaugmented set used here).
+
+      Actual ARC-AGI-2 grid sizes:
+        Test input:  min=16, max=900, mean=506, median=482 tokens
+        Test output: min=16, max=900, mean=417, median=372 tokens
+        Demo input:  min=25, max=900, mean=353, median=300 tokens
+        Demo output: min=10, max=900, mean=278, median=225 tokens
+        Demo pairs per puzzle: 2-6 (mean 2.98, mostly 3)
+
+      New architecture sequence lengths (demos + test_in + test_out + K=16 THINK):
+        Min=624, Max=9016, Mean=2850, Median=2662
+        P90=4528, P95=5416, P99=7799
+
+      KEY FINDING: ARC-AGI-2 grids are much larger than ARC-AGI-1.
+        Many puzzles hit the 30×30=900 cap — the grids genuinely ARE that large.
+        Median seq 3.6× longer than AGI-1 (2662 vs 744 tokens).
+        AGI-2 requires 8-16K context window for full coverage. Flash attention REQUIRED.
+
+      AGI-1 vs AGI-2 comparison:
+        ARC-AGI-1: Median=744,  P90=1706, Max=3268  → 4K window covers all 40 puzzles
+        ARC-AGI-2: Median=2662, P90=4528, Max=9016  → needs 8K+ for P90, 16K for P99
+
+  PLAN: AGI-1 FIRST, AGI-2 LATER
+      Validate the full new architecture on ARC-AGI-1 (40-puzzle intensive set).
+        - Data infrastructure already built, failure modes fully analyzed
+        - 4K context window, standard hardware, no long-context tricks
+      Once AGI-1 shows novel generalization, extend to AGI-2:
+        - Same architecture, same curriculum — just new data + longer context window
+        - Flash attention (required), possibly sequence packing for efficiency
+        - No separate failure mode analysis of TRM on AGI-2 needed (we're leaving TRM)
+      AGI-2 performance is the ultimate goal but AGI-1 is the validation target.
+      When extending to AGI-2:
+        - K range shifts right: K ∈ {16, 32, 64, 128} (harder rules need more thinking space)
+        - Model may need to scale (more heads/layers to process complex rules from large grids)
+        - Context window: 8K+ with flash attention (engineering, not architecture)
+        - Redo K sweep for AGI-2 after AGI-1 results inform baseline K
+
+  [x] EXP C: MLP CAPACITY SANITY CHECK — COMPLETE (2026-03-23)
+      Question: can a small bidirectional transformer memorize a random 10-color
+      permutation mapping given all 10 demo pairs explicitly in context?
+
+      RESULT: Persistent 0% exact across 4 variants. BUT the failure mode revealed
+      important architectural and training facts. NOT a simple capacity failure.
+
+      --- EXP C v1 (absolute pos, block-MASK format) ---
+      Loss stuck at 2.303 = log(10) = uniform distribution floor.
+      Token accuracy = ~10% = random chance throughout all 30 epochs.
+      CAUSE: Absolute position embeddings dominate the residual stream.
+        Q/K dot products are position-driven, not content-driven.
+        Attention is perfectly uniform across all demos, input-independent.
+        Model ignores token content entirely.
+
+      --- EXP C v2 (absolute pos, interleaved format) ---
+      Interleaving test_in and MASK tokens (MASK immediately adjacent to its test_in)
+      made NO difference. Same uniform attention, same 0% exact.
+      This rules out "positional correspondence was the only problem."
+      Confirms: absolute embeddings are the root cause regardless of layout.
+
+      --- EXP C v3 (RoPE, block-MASK format) ---
+      KEY IMPROVEMENT: attention becomes content-sensitive.
+        Before training: uniform (0.09 per demo, identical across examples).
+        After 40 epochs: non-uniform (d8/d9 preferred), patterns VARY with query color.
+        Top-5 attended positions differ between examples with different test_in colors.
+      Still 0% exact — but now the model is actually using content to attend.
+      Failure: proximity shortcut (d8/d9 = closest demos to test_in block).
+        Loss falling slowly from fixed 2000-task training set.
+        Only 1240 gradient steps total — too few.
+
+      --- EXP C v4 (RoPE, streaming data, 15K steps = 960K unique tasks) ---
+      Content-sensitivity = 0.0001 (effectively zero).
+      Loss never moves from 2.302.
+      Proximity bias GONE (streaming prevents memorization, no fixed positional bias).
+      But model also learns nothing about content-based matching.
+      Local minimum: uniform output (loss = log(10)) is stable and hard to escape
+      from cold-start initialization with no curriculum.
+
+      FINDINGS SUMMARY:
+      1. Absolute position embeddings are definitively broken for in-context lookup.
+         They dominate content signals in Q/K → model ignores input entirely.
+         DECISION: RoPE is required. Not optional.
+      2. Cold-start training on the full task doesn't work even with 960K unique tasks.
+         The uniform-output local minimum is stable from random initialization.
+         The model needs a curriculum to escape it.
+      3. Curriculum is architecturally necessary, not just a stability nicety.
+         EXP C shows that without curriculum, the model cannot learn in-context
+         lookup from scratch — regardless of positional encoding or training volume.
+         The Phase 2 progressive curriculum is the mechanism that makes the task
+         learnable at all (Stage 0 provides a supervised signal while all demos are
+         visible as text; later stages gradually remove demos; model is never cold-started).
+      4. The MLP capacity question is unanswerable in isolation.
+         Cannot separate "insufficient capacity" from "training dynamics failure."
+         Capacity gets validated naturally in Phase 2 Stage 0 — if Stage 0 fails
+         with full text demos visible, then it's a capacity issue.
+
+      --- EXP C v5 (two-stage curriculum: text format → grid format, warm-start) ---
+      Script: analysis/expC_v5_curriculum.py
+      Log: analysis/results/expC_v5.log
+      Question: does warm-starting from text-format 1-hop lookup help bridge the
+      cold-start failure on grid format?
+
+      Stage 0 (text, 42 tokens): converged at step ~6500, best exact = 0.9844.
+        Zero-shot to grid BEFORE any Stage 1 training: exact = 0.0000.
+      Stage 1 (grid, warm-started, 30K steps): 0% exact throughout. FAIL.
+
+      Attention diagnostic — the critical signal:
+        Stage1-init (just after Stage0): content_std=0.0149, entropy=1.941/2.303
+          d7=0.325, d9=0.185 — non-uniform, content-sensitive.
+          Stage 0 DID build transferable content-sensitive representations.
+        Step 5000: content_std=0.0007, entropy=2.188/2.303 — COLLAPSED to near-uniform.
+        Step 10000: content_std=0.0003 — indistinguishable from cold-start v4 baseline.
+        Step 30000: content_std=0.0003 — never recovered.
+
+      VERDICT: FAIL. Format gap is too large. Warm-start gives a 15-50× better
+      starting point than cold (content_std 0.0149 vs 0.0001) but gradient signal
+      from grid lookup is too weak — model forgets content sensitivity within 5K steps
+      and settles back into the uniform attractor.
+
+      KEY CONCLUSION: Phase 2 curriculum must stay in grid format throughout.
+      No text→grid format jump. Phase 2 Stage 0 (full demos as grids, cold start)
+      must work on its own. Whether it does depends on ARC's structural regularity
+      giving cross-task features that random permutations lack. → EXP C v6.
+
+      --- EXP C v6 (RoPE, cold-start on real ARC tasks, 50K steps) — 2026-03-24 ---
+      Script: analysis/expC_v6_arc_coldstart.py
+      Log: analysis/results/expC_v6.log
+      Question: can a cold-start bidirectional transformer learn in-context rule induction
+      from real ARC tasks? (v4 failed on random permutations cold-start — do ARC's
+      structured rules change the picture?)
+
+      Model: 3.16M params, 4 layers, d=256, mlp=1024, RoPE, batch=8 (reduced from 32
+      due to OOM on long sequences in batch padding).
+      Data: 40 ARC puzzles × streaming color-perm augmentation. Eval: 800 examples (20
+      per puzzle). Sequence lengths: min=98, max=3260, mean=844, median=734.
+
+      RESULT: STRONG PASS.
+
+      Loss trajectory:
+        Step    1K: loss=2.038 → BELOW ln(10) floor (2.303) immediately!
+        Step    5K: loss=1.314, tok=52.6%, exact=0%
+        Step   11K: loss=0.626, tok=76.6%, exact=2.5%  ← first nonzero exact
+        Step   15K: loss=0.202, tok=92.4%, exact=26.5%
+        Step   21K: loss=0.014, tok=99.5%, exact=71.4%
+        Step   29K: loss=0.0004, tok=99.99%, exact=98.5%
+        Steps 43K+: loss=0.0000, tok=100%, exact=100% — ALL 40 PUZZLES SOLVED
+
+      Per-puzzle final (step 50K): 40/40 exact=1.000.
+        Includes: 0d3d703e (color permutation, TRM's hardest failure): 100% exact.
+        Includes: 007bbfb7 (fractal tiling, TRM near-miss): 100% exact.
+        Includes: eb5a1d5d (seq=2505 tokens): 100% exact.
+        Includes: 57aa92db (seq=3260 tokens): 100% exact.
+        ALL rule types that TRM failed on solved with in-context demos.
+
+      KEY CONTRAST WITH v4:
+        v4 (random permutations, 960K tasks): loss NEVER moved from 2.302, exact=0% always.
+        v6 (real ARC, 50K tasks equivalent): below floor at step 1K, 100% exact by step 43K.
+        The difference is entirely task structure. ARC has recurring spatial motifs
+        (rotation, color replacement, flood fill) that transfer across puzzles. Random
+        permutations are independent islands — no cross-task structure, no transfer.
+
+      WHAT THIS PROVES:
+        1. Phase 2 Stage 0 is VIABLE and POWERFUL. All-demos-in-context, cold start,
+           3.16M params → 100% exact on all 40 puzzles within 50K steps.
+        2. The format (actual grid sequences, RoPE, bidirectional) works as designed.
+        3. Even TRM's hardest failures (color permutation, fractal tiling) are solvable
+           when demos are in-context. Confirms demo isolation as the root TRM failure.
+        4. Cold-start works for structured tasks. Only curriculum is needed when the task
+           has NO cross-task structure (random permutations). ARC has structure → no
+           curriculum needed for Stage 0.
+
+      IMPORTANT CAVEAT: This is Stage 0 — all demos visible, 40 training puzzles, same
+      puzzles at train and eval (just different color permutations). This is NOT
+      generalization to unseen puzzles. The model is learning the rules of these 40
+      puzzles in-context, which is the point of Stage 0 (validate the mechanism).
+      Generalization to unseen puzzles is the Phase 2 novel-puzzle evaluation.
+
+      REVISED EXP C INTERPRETATION:
+      The experiment was designed to test MLP capacity. It revealed a deeper insight:
+      in-context lookup requires curriculum training, not just capacity. This changes
+      how we read "EXP C passes/fails" — the pass criterion is now implicitly embedded
+      in Phase 2 Stage 0 (can the model learn test_out from full-text demos?).
+      If Stage 0 fails → capacity issue → widen MLP. If Stage 0 passes → proceed.
+
+--- PHASE 1 — OPTIONAL PAPER ABLATIONS (not on critical path for Phase 2) ---
+
+  STATUS: Phase 1 is no longer blocking. EXP C v6 showed that cold-start in-context
+  learning works on real ARC tasks without RSM, without curriculum, without embeddings.
+  Phase 2 design decisions no longer depend on Phase 1 results.
+
+  Run these AFTER Phase 2 is underway, on a spare GPU, if you need ablation data for
+  the paper. Both are clean experiments with clear expected outcomes — good paper content
+  but not required to decide what to build next.
+
+  [ ] EXP A: RSM TRAINING ON CURRENT TRM  [OPTIONAL — paper ablation]
+      Change ONLY the training signal. Same architecture, same dataset, same embeddings.
+      Replace deep supervision (loss every step) with:
+        - Loss only at a randomly sampled step (stochastic scheduling)
+        - Equal probability for each step 1..16
+      Eval: run full step curve analysis (same as EXP 1+2). Compare to baseline.
+      Expected result: dynamics stabilize (less corruption), but step 1 still dominates.
+      TRM is still a memorization machine — RSM doesn't fix the root cause.
+      Purpose: paper baseline showing training signal alone is insufficient without
+      architectural change. NOT needed to decide on Phase 2 design.
+
+  [ ] EXP B: CONTENT-BASED EMBEDDING  [OPTIONAL — paper ablation]
+      Replace the per-puzzle lookup table with a small encoder:
+        embedding = encoder(demo_in_1, demo_out_1, ..., demo_in_N, demo_out_N)
+      Same TRM recurrence, same training otherwise.
+      Encoder architecture: small bidirectional transformer (2-4 layers) over the
+      concatenated demo pairs. Output: pool to puzzle_emb_ndim dimensions.
+      Test separately on:
+        - The 24/40 weight-generalization failure puzzles
+        - The 9/40 rule-representation failure puzzles
+      Expected result: may fix some of the 24, but not the 9 (permutation tables,
+      fractal rules can't be compressed into a fixed vector no matter how rich the encoder).
+      Two valuable outcomes:
+        (a) Helps substantially → signal quality matters, worth documenting.
+        (b) Doesn't help → definitive proof that fixed-vector compression is insufficient.
+            "Even when the embedding is COMPUTED from demos rather than looked up,
+             the model still fails. Demos must be IN CONTEXT, not compressed."
+      This is the strongest motivation for Phase 2. NOT needed to start building it.
+
+--- PHASE 2 — NEW ARCHITECTURE (LOCKED SPEC 2026-03-24) ---
+
+  ===== SEQUENCE FORMAT =====
+
+  [demo_in_1 | SEP | demo_out_1 | SEP | demo_in_2 | SEP | demo_out_2 | SEP | ...
+   | test_in | SEP | THINK_1 ... THINK_K | MASK_1 ... MASK_N]
+
+  - Actual grid sizes — NO padding to 30×30. Each grid flattened row-major with ROW_SEP
+    tokens between rows. Variable length across puzzles.
+  - When a demo is removed by curriculum, demo_out positions become verification MASKs:
+      [demo_in_k | SEP | VERIFY_MASK_1 ... VERIFY_MASK_M | SEP]
+  - Vocabulary (14 tokens total):
+      0-9: color tokens
+      10:  SEP       — demo pair / section separator
+      11:  ROW_SEP   — row boundary within a grid
+      12:  MASK      — test output positions (and verification mask positions)
+      13:  THINK     — THINK token type marker (K of these appear after test_in|SEP)
+  - Positional encoding: flat 1D RoPE over the full sequence (domain-agnostic).
+    If spatial rules require it, try 2D RoPE per-grid as AM7 fallback.
+
+  ===== THINK TOKEN DESIGN =====
+
+  - K=16 learned embeddings (starting point; K sweep: {2, 4, 8, 16, 32}).
+  - THINK tokens attend BIDIRECTIONALLY to full sequence (all demos, test_in) AND to
+    each other — rule hypotheses are not independent; they must communicate.
+  - K IS A RULE COMPLEXITY DECISION, NOT A DEMO COUNT DECISION.
+    AGI-1 rules (color permutation, rotation, spatial): K=8-16 sufficient.
+    AGI-2 rules (harder, larger grids): likely K=32-64. Redo K sweep after AGI-1.
+
+  - ITERATIVE REFINEMENT (T thinking iterations per forward pass):
+      Iteration 1: full sequence → THINK outputs T₁
+      Iteration 2: replace THINK inputs with T₁, re-embed everything else fresh → T₂
+      Continue for T iterations.
+      Only THINK token representations carry across iterations. Demo/test tokens
+      re-embedded from scratch each iteration (no state leakage through them).
+    T during training: sampled from log-normal Poisson (like Recurrent Depth paper).
+    T during eval: fixed at T_max.
+    Truncated backprop through last k=min(T, 8) iterations for memory efficiency.
+
+  - Random initialization at inference: s₀ ~ N(0, σ²) added to learned THINK embeddings.
+    Enables multi-sample inference (run K_samples times, select best by verification score).
+
+  ===== OUTPUT PREDICTION (MASKED PARALLEL) =====
+
+  - All MASK positions (test output + verification MASKs) are part of the sequence.
+  - Standard bidirectional attention — MASK tokens attend to THINK tokens + full visible
+    sequence automatically. No separate cross-attention head needed.
+  - Single-pass parallel prediction of all MASK tokens. Simplest approach first.
+  - At test time: run inference K_samples=10 times with different THINK random inits.
+    Select output whose THINK tokens best predict all visible demo outputs (verification score).
+  - Iterative re-masking (AM3) deferred to Phase 3 if single-pass hits a ceiling.
+  - Discrete diffusion (AM4) deferred to Phase 3+.
+
+  ===== PROGRESSIVE CURRICULUM =====
+
+  - Stage 0: ALL demos visible as grids. No THINK tokens yet. Standard supervised loss on
+    test output MASKs. This is exactly v6. Train until convergence.
+  - Stage 1: Insert K THINK tokens. Remove LAST demo pair → its demo_out becomes
+    verification MASKs. Loss = test_loss + λ_verify × verify_loss. λ_verify=0.3.
+  - Stage 2: Remove second-to-last demo pair. Same K THINK tokens (not increased).
+    λ_verify → 0.5.
+  - Continue removing one demo pair per stage until all removed (final stage).
+  - Puzzles with fewer demos finish earlier:
+      2-demo puzzle → stages 0, 1, 2 (final = stage 2)
+      5-demo puzzle → stages 0, 1, 2, 3, 4, 5 (final = stage 5)
+  - Batches MIX puzzles at different stages — each puzzle advances at its own pace.
+    Same as Coconut handling variable-length reasoning chains.
+  - Stage advancement: when current stage loss plateaus (no improvement for 2 epochs).
+    Monitor per-stage loss curves carefully.
+  - λ_verify ramps: 0.3 (stage 1) → ... → 1.0 (final stage).
+
+  ===== TRAINING SIGNAL =====
+
+  - Loss on MASK positions ONLY (test output + verification MASKs).
+    Everything else (demos, test_in, SEP, ROW_SEP) gets ignore_index=-100.
+  - Verification loss: CE on removed demo_out VERIFY_MASK positions, weighted by λ_verify.
+    This is what forces THINK tokens to actually encode the rule. Without it, THINK tokens
+    are passengers — model relies on remaining text demos and collapses at final stage.
+  - Stochastic iteration scheduling (RSM-style): ONLY in the final curriculum stage.
+    Earlier stages: fixed T=T_max.
+    Final stage warm-up first: run T=T_max for N_warmup epochs until loss stabilizes.
+    Then: sample random T ∈ {1...T_max} for each batch. Forces model to be correct from
+    any thinking depth.
+    N_warmup = ~20% of total final-stage budget.
+  - No per-puzzle embeddings. No high-LR embedding tricks.
+
+  ===== MODEL SIZE AND ARCHITECTURE =====
+
+  - Start at v6 size: 4 layers, d=256, 4 heads, MLP width=1024, ~3.7M params.
+    Scale up only if Stage 0 fails or K sweep shows improvement up to K=32.
+    If needed: d=512, 8 heads, ~7M params first. Then 50-100M if still limited.
+  - Single network — same weights process demos, THINK tokens, and MASK tokens.
+  - Bidirectional transformer, RoPE, no causal mask.
+  - Standard AdamW, bf16 training. FlexAttention for custom masking if speed becomes
+    an issue (start with naive implementation).
+
+  ===== TRAINING DATA =====
+
+  - 40 ARC puzzles, 1000 color-perm augments each, streaming (fresh augments every batch).
+  - Dihedral augmentations (rotation, reflection) alongside color permutation.
+  - CRITICAL: demo pairs and test input MUST come from DIFFERENT augments.
+    If same augment: model solves by copying spatial patterns, not rule induction.
+    Sample demos from augment_set A, test_in from augment_set B (A ∩ B = ∅).
+  - Novel puzzle eval: 30/10 split (30 train, 10 held-out zero-shot at inference).
+
+  ===== DE-RISKING: EXP C v6b =====
+
+  Run BEFORE committing to the full Phase 2 build. ~1-2 days.
+
+  Setup:
+    - Start from v6 checkpoint (step 43K+, 100% exact on 40 puzzles, all demos visible).
+    - Remove 2 demo pairs. Insert K=16 THINK tokens. Add verification loss on removed
+      demo_out positions (λ_verify=0.5). Train 30K more steps.
+
+  Pass criterion: exact > 30% on test outputs (any meaningful recovery).
+  Also check: attention weights from THINK tokens to demo regions — are they attending
+  to relevant positions or are they diffuse/random?
+
+  Failure criterion: exact stays near 0% OR THINK tokens show uniform/diffuse attention.
+  If fail: investigate whether THINK tokens are used at all before proceeding.
+
+  Why this is the right de-risk:
+    v6 proves Stage 0 (all demos, no THINK tokens). v6b proves Stage 1 transition
+    (the THINK compression step). If v6b passes, the entire curriculum pipeline is
+    validated end-to-end in miniature. If not, find out now, not after building.
+
+  Kill condition for v6b: fails AND widening to d=512 doesn't fix it
+  → THINK token compression fundamentally doesn't work → need architecture rethink.
+
+  ===== IMPLEMENTATION STEPS =====
+
+  [ ] Data pipeline
+      - New sequence format with actual grid sizes + ROW_SEP between rows
+      - Variable demo count support (2-8 per puzzle)
+      - Curriculum stage parameter: which demo pairs to replace with VERIFY_MASKs
+      - Two label tensors: test_labels (test MASK positions) + verify_labels (VERIFY_MASK positions)
+      - Demo/test augments drawn from different augment buckets (see Training Data above)
+      - 30/10 train/holdout split built in from the start
+
+  [ ] Model implementation
+      - Bidirectional transformer (causal=False)
+      - THINK tokens: K learnable embeddings inserted after test_in|SEP
+      - Iterative refinement loop: T iterations, THINK carry, demo/test re-embedded
+      - Single lm_head over all MASK positions (test + verify)
+      - Remove from TRM: puzzle embedding table, z_H/z_L, ACT loop, q_halt head
+      - Keep: transformer blocks, lm_head, bidirectional attention, RoPE
+
+  [ ] Training loop
+      - Outer loop: curriculum stages. Inner loop: epochs until plateau.
+      - Per-batch: stage is per-puzzle (mix stages in batch)
+      - Loss = CE(test_MASKs) + λ_verify(stage) × CE(verify_MASKs)
+      - RSM active only in final stage, after N_warmup epochs
+      - Evaluation at end of each stage: step curve T=1,2,4,8,16 + held-out accuracy
+
+--- PHASE 2 EXPERIMENTS (run alongside implementation) ---
+
+  [ ] STEP CURVE ANALYSIS (primary success criterion)
+      At each curriculum stage end, measure accuracy vs T (number of thinking iterations):
+        T = 1, 2, 4, 8, 16.
+      PASS: accuracy at T=8 > accuracy at T=1 by >5pp AND improvement is monotonic on
+        puzzles where T=1 exact=0. At least 3 TRM-unsolvable puzzles must reach exact=1
+        by T=K. Aggregate metric alone is insufficient — need per-puzzle evidence.
+      FAIL: T=1 still dominates on failure puzzles. Recurrence is idle.
+      Debug path: check verification loss (is it being minimized?), check THINK attention
+        weights (are they attending to demo positions, or diffuse?).
+
+  [ ] K SWEEP
+      Train K ∈ {2, 4, 8, 16, 32} variants. Plot accuracy vs K. Find the knee.
+      Expected knee: K=8-16 for 40-puzzle AGI-1 set.
+      AGI-2 sweep deferred until AGI-1 results inform starting K.
+
+  [ ] CURRICULUM ABLATION
+      Train without curriculum: all demos always as text, THINK tokens present but never
+      forced to compress. Expect collapse (analog of Coconut 97→76% drop and v4 failure).
+
+  [ ] VERIFICATION LOSS ABLATION
+      Train with curriculum but λ_verify=0. Expect cliff at final stage when all demos
+      removed — model must use THINK tokens for first time without having learned to.
+
+  [ ] PER-PUZZLE BREAKDOWN (direct comparison to TRM EXP 6)
+      Does new architecture fix the 24/40 weight-generalization failures?
+      Does it fix the 9/40 rule-representation failures (color permutation, fractal)?
+      Method: same as EXP 6 — run inference on demo grids vs test grid.
+
+  [ ] NOVEL PUZZLE EVALUATION (run ALONGSIDE ablations, not after)
+      CRITICAL: set up 30/10 split BEFORE training begins. Log held-out accuracy from
+      the very first checkpoint — want to see the trajectory, not just final number.
+      Even 5-10% on held-out = qualitative breakthrough (TRM: 0%, needs embedding).
+
+      Hold-out set (10 puzzles) MUST include:
+        - 0d3d703e (rule representation failure — hardest for TRM)
+        - 007bbfb7 (near-miss plateau — TRM gets 98.99% but still fails)
+        - 1-2 TRM-solved puzzles (sanity check, verify no regression)
+
+      Multi-sample inference: K_samples=10 with different THINK random inits, select
+      output with best verification score. Report single-sample vs multi-sample.
+      Full 400-puzzle scaling deferred to Phase 3 after 40-puzzle validates.
+
+--- PHASE 3 — SCALING, ITERATION ---
+
+  [ ] AUGMENTATION STRATEGY (for new architecture)
+      TRM used 1000 augments per puzzle to train embeddings. New architecture doesn't
+      need embeddings. But augmentation still helps weight generalization.
+      Question: how many augments per puzzle are needed for in-context learning?
+      Hypothesis: fewer augments needed (context provides rule signal) but more puzzle
+      TYPES needed (model must learn the meta-rule of "induce from demos").
+      Experiment: train with {10, 100, 1000} augments per puzzle, measure held-out accuracy.
+
+      CRITICAL DETAIL: During training, demo pairs and test input MUST be drawn from
+      DIFFERENT augments of the same puzzle.
+        Why: if demo pairs and test input use the same augment, the model can solve the task
+        by copying spatial patterns directly (same color palette, same rotation) without
+        inducing the underlying rule. This is equivalent to memorizing the augment, not
+        learning the rule.
+        Implementation: when constructing a training sequence for puzzle P, sample demo pairs
+        from augment_set A and test input from augment_set B (A ∩ B = ∅). Color permutations
+        and rotations must differ so the rule must be generalized across augments.
+
+  [ ] SCALING
+      If 7M shows clear capacity limits: scale to 50-100M params.
+      Monitor: does step curve improve? Does novel puzzle accuracy improve?
+      Do NOT scale before validating the architecture works at 7M.
+
+  [ ] TOKEN-LEVEL ACT (if still seeing corruption)
+      If THINK token approach still shows correct→corrupt dynamics on specific puzzles:
+      add per-output-position halt signal. Each output position freezes when confident.
+      Deferred until after masked parallel prediction is working.
+
+  [ ] DISCRETE DIFFUSION OUTPUT (v2)
+      If masked parallel prediction (1-shot or 2-3 iteration) shows a ceiling:
+      upgrade to discrete diffusion (MDLM or D3PM) over the output grid.
+      Rule induction stage (THINK tokens) stays the same.
+      Only the output generation changes: noisy output → denoise to clean output.
+      Defer until masked parallel hits a concrete ceiling (identify what puzzle types fail).
+
+--- KILL CONDITIONS (stop and reconsider architecture if any are triggered) ---
+
+  KILL 1: EXP C v6b fails AND widening to d=512 doesn't fix it.
+    THINK token compression fundamentally doesn't work. Need architecture rethink
+    before building the full Phase 2 pipeline.
+
+  KILL 2: Curriculum ablation shows no difference from curriculum training.
+    Curriculum isn't needed — architecture works differently than expected.
+    Investigate why before continuing (may be a positive surprise, or a sign of
+    something unexpected).
+
+  KILL 3: Novel eval shows 0% on hold-out WITH high training accuracy (>50% on
+           train puzzles). Model memorized 30 templates, not rule induction.
+    Architecture doesn't generalize. Need different approach.
+
+  KILL 4 (superseded): EXP C fails AND widening doesn't fix it.
+    Superseded by v6 STRONG PASS. EXP C is done — bidirectional transformer with
+    RoPE on real ARC tasks does learn in-context rule induction cold-start.
+
+--- OPEN QUESTIONS (track answers as experiments run) ---
+
+  EMPIRICAL (need experiments to answer):
+  OQ1: Does the progressive curriculum work for evidence compression (not step compression)?
+       Can the model learn to compress 2 demo pairs into THINK tokens at stage 2, without
+       seeing those demos as text? This is the key unknown. Verification loss is the mitigation.
+  OQ2: Does superposition emerge in THINK tokens? Do they encode rule hypotheses in
+       superposition?
+       Method (ordered by cost):
+         1. ATTENTION WEIGHTS FIRST (free, no extra training): inspect what demo positions
+            each THINK token attends to. Do THINK tokens attend strongly to demo_out positions
+            vs demo_in positions? Do different THINK tokens specialize to different demos?
+            Does attention pattern differ between solved vs unsolved puzzles?
+         2. INNER-PRODUCT PROBING (only if attention weights are inconclusive): train a linear
+            probe on THINK token representations to decode rule features (color, rotation, etc).
+            More expensive — requires labeled rule features per puzzle.
+       Do NOT jump to probing before checking attention weights. Attention weights are often
+       sufficient and directly interpretable.
+  OQ3: What K is actually needed for ARC? (K sweep answers this)
+  OQ4: Is RSM scheduling necessary in the final stage, or does curriculum alone suffice?
+
+  ARCHITECTURAL (may need theory or small ablations):
+  OQ5: Does cross-attention for output (MASK → THINK vectors) outperform full bidirectional
+       attention? (Former is more explicit, latter is simpler to implement)
+  OQ6: Should THINK tokens have fixed positional IDs or no position? (Ablation)
+  OQ7: What's the right MLP width for the full architecture? (EXP C informs this)
+
+  TRAINING (tune during Phase 2):
+  OQ8: epochs_per_stage — too few = not converged, too many = overfit to stage.
+  OQ9: λ_verify (verification loss weight) — too high = dominates main loss, too low = ignored.
+  OQ10: Should λ_verify decay across curriculum stages? (Final stage: λ→0 since no demos removed)
+
+================================
+ALTERNATIVE METHODS (2026-03-24)
+================================
+
+Deferred techniques to try if Phase 2 hits a ceiling or for Phase 3/paper ablations.
+Tagged by priority: [P2] = try in Phase 2 if needed, [P3] = Phase 3, [P3+] = much later.
+
+  AM1: RL FINETUNING AFTER SUPERVISED CURRICULUM  [P3]
+    After curriculum training, add RL phase. Reward: binary exact match (1 if all tokens
+    correct, 0 otherwise). Algorithm: GSPO or MaxRL.
+    Pushes model toward globally consistent rule hypotheses.
+    The verification score (predicting demo outputs) is a natural dense reward signal.
+    Design requirement: architecture must be RL-compatible (keep it clean, no stop-grad hacks).
+
+  AM2: MULTI-SAMPLE INFERENCE WITH VERIFICATION-BASED SELECTION  [P2 — already in spec]
+    Run K_samples times with different random THINK initializations s₀ ~ N(0, σ²).
+    Select output whose THINK tokens best predict all visible demo outputs.
+    Cheap TRT-style inference — no multi-round prompting needed.
+    Already in the Phase 2 spec for novel puzzle eval. Evaluate alongside single-sample.
+
+  AM3: ITERATIVE RE-MASKING FOR OUTPUT REFINEMENT  [P3]
+    MaskGIT-style: after single-pass prediction, re-mask lowest-confidence positions,
+    predict again. 2-3 rounds. Gives model chance to enforce global consistency
+    (symmetry, tiling, repetition rules). Defer until single-pass hits a ceiling.
+
+  AM4: DISCRETE DIFFUSION FOR OUTPUT GENERATION  [P3+]
+    Replace masked parallel with discrete diffusion (MDLM or D3PM) over the output grid.
+    Rule induction stage (THINK tokens) unchanged — only output generation changes.
+    Significant engineering complexity. Defer until masked parallel hits a concrete ceiling.
+
+  AM5: VQ-VAE-STYLE THINK TOKEN REGULARIZATION  [P3]
+    Apply codebook loss + commitment loss to THINK tokens (VQ-VAE codes).
+    Forces THINK tokens toward stable, reusable representations.
+    Only add if probing shows THINK tokens don't naturally cluster.
+    Test first: do THINK tokens cluster by rule type WITHOUT regularization?
+    (Attention weight inspection → linear probe → VQ-VAE, in increasing cost order.)
+
+  AM6: BIDIRECTIONAL COCONUT — THE NAMED PARADIGM  [current Phase 2]
+    K latent thinking tokens, bidirectional attention over full demo+test sequence,
+    iterative refinement, progressive curriculum. This IS the Phase 2 architecture.
+    Named here so it's citable. If it works on ARC, the paradigm applies to any
+    rule-induction domain (text, sequences) without architectural changes.
+    Domain-agnostic property: flat RoPE + row-major serialization.
+
+  AM7: 2D POSITIONAL ENCODING  [P2 fallback if flat RoPE fails]
+    If flat 1D RoPE fails (model can't learn spatial relationships within grids),
+    try per-grid 2D RoPE or learned 2D position embeddings.
+    Cost: breaks domain-agnosticity; model needs to know grid boundaries.
+    Only try if flat RoPE is demonstrably failing on spatial rules (rotation, reflection,
+    tiling). v6 result suggests flat RoPE works fine — this is a backup.
+
+  AM8: CURRICULUM WITH SIMULTANEOUS DEMO REPLACEMENT  [P2 ablation]
+    Instead of removing one demo at a time, remove ALL demos simultaneously and give
+    a large number of THINK tokens. Tests whether holistic compression works without
+    incremental scaffolding.
+    Motivation: avoids the "remaining text demos do the heavy lifting" failure mode (OQ1).
+    Try if standard one-at-a-time curriculum shows cliff-at-final-stage failure (verification
+    loss ablation would diagnose this).
+
+  AM9: DEEPLATENT REASONING (DLR) — RL IN CONTINUOUS THOUGHT SPACE  [P3+]
+    RL directly on THINK token representations rather than on discrete outputs.
+    THINK tokens are the "policy"; verification score is the reward.
+    Intersection of latent recurrence and RL. Highly experimental.
+
+  AM10: TRT-STYLE MULTI-ROUND REFINEMENT AT TEST TIME  [P3]
+    After model produces output, feed it back as additional context and re-run inference.
+    Model sees: demos + its previous output + THINK tokens → refined output. Multiple rounds.
+    Expensive but could help hard puzzles. Defer to Phase 3.
+
+  AM11: VERIFICATION-GUIDED EARLY STOPPING AT INFERENCE  [P2 — easy win]
+    During T thinking iterations at inference, check verification accuracy after each
+    iteration T. If THINK tokens perfectly reconstruct all visible demo outputs, stop early.
+    Principled version of ACT: ground-truth signal (demo reconstruction) instead of TRM's
+    q_halt (stability detector). Unlike q_halt, this has an actual correctness criterion.
+    Easy to add to inference loop. Try after basic model is working.
+
+================================
+NOTES
+================================
+
+- puzzle_emb_lr = 1e-2 (much higher than main lr=1e-4) — embeddings train fast
+- puzzle embeddings are per-augment lookup table, NOT content-based
+- ema=False in training (run_arc40_intensive.sh) — not causing issues
+- The 40-puzzle subset was chosen for tractability; findings should transfer
+  to the full 400-puzzle problem at higher compute
+- halt_steps=16 always at eval: currently hardcoded. EXP 3 tests the alternative.
+- RUNTIME constraints on z_H (gated updates, EMA) were tried in SuRe and caused
+  plateau. Avoid. If dynamics need fixing, change the TRAINING SIGNAL (RSM approach),
+  not the forward pass.

@@ -1,0 +1,38 @@
+# Configuration for the SuRe Network model
+# Inherits defaults from cfg_pretrain.yaml unless overridden here.
+
+# --- SuRe Change: Point to the SuReNetwork class ---
+name: recursive_reasoning.sure@SuReNetwork # Changed from recursive_reasoning.trm@TinyRecursiveReasoningModel_ACTV1
+
+# --- SuRe Change: Add SuRe-specific hyperparameter ---
+# Number of discrete states for the reasoning state 'z' (e.g., 9 for Sudoku 1-9, 10 for ARC colors 0-9)
+# !!! THIS SHOULD BE OVERRIDDEN VIA COMMAND LINE BASED ON THE TASK !!!
+num_state_classes: 9 # Defaulting to 9 based on the user's Sudoku run.sh
+
+# --- Parameters copied from trm.yaml (can be overridden) ---
+loss:
+  name: losses@ACTLossHead
+  loss_type: stablemax_cross_entropy # Keep stablemax as per TRM baseline
+
+halt_exploration_prob: 0.1
+halt_max_steps: 16
+
+H_cycles: 16 # Outer loop cycles (T) - Max Horizon
+L_cycles: 6 # Inner "think" loop cycles (n)
+
+# H_layers: 0 # Not used by SuRe or TRM implementation provided
+L_layers: 2 # Number of layers in the core network (F_core)
+
+hidden_size: 512 # d_model
+num_heads: 8
+expansion: 4 # Expansion factor for SwiGLU
+
+puzzle_emb_ndim: ${.hidden_size} # Dimension matches hidden_size
+
+pos_encodings: rope # Default positional encoding type
+forward_dtype: bfloat16 # Default data type
+
+# Ablation flags from TRM (can be overridden)
+mlp_t: False # Use MLP in core block instead of attention
+puzzle_emb_len: 16 # Fixed length for puzzle embedding sequence part
+no_ACT_continue: True # Use simplified ACT halt loss (sigmoid(q_halt) > 0)
