@@ -1,134 +1,308 @@
 # arc-rule-induction
 
-Few-shot rule induction on ARC-AGI: diagnosing recursive reasoners, and a discrete
-flow-matching alternative.
+Teaching a model to work out the rule of an ARC puzzle from three examples, then apply it to a
+new one.
 
-Given a handful of demonstration `(input grid, output grid)` pairs, predict the test output
-for a new test input — exactly, pixel for pixel. The hidden transformation is a *program*,
-given only through examples. This repository is the record of two attempts at that problem
-and the diagnostic work connecting them.
+ARC gives you a handful of input/output grid pairs. Some transformation maps every input to its
+output. You never see it stated. You get three examples, then a fresh input, and you have to
+produce the output exactly, every pixel. The transformation is closer to a small program than to
+a label, so the search space is combinatorial and three examples is almost nothing.
 
-**Status:** active research, mid-stream. The current architecture (CDFM) has one V0 trained to
-5,000 of 100,000 steps. Nothing here is a finished result.
+This repo holds two attempts at it and the diagnostic work that connects them. The diagnosis is
+the part worth reading first, because it killed the first architecture and defined the second.
 
 ---
 
-## The short version
+## Headline numbers
 
-**Phase 1 — TRM and SuRe (Oct 2025 – Mar 2026).** Started from TRM, a 7M-parameter tied-weight
-recurrent reasoner (45% ARC-AGI-1, 8% ARC-AGI-2), and tried to improve it. Nine SuRe variants,
-all of which converged faster than TRM early and then plateaued below it. None ever won.
-
-**Phase 2 — diagnosis (Mar 2026).** Rather than keep guessing, instrumented TRM directly. The
-finding that reframed the project: **TRM does no in-context learning.** Each batch row is one
-grid; demos are never in context; the puzzle embedding *is* the rule storage. Consequences,
-measured:
-
-| finding | evidence |
+| what was measured | result |
 |---|---|
-| One ACT step does ~96% of the work | step 1 = 10% exact, step 16 = 12.5% |
-| Weight generalization is the bottleneck, not embedding capacity | 24/40 puzzles: demos 33–100% exact, test 0% |
-| `q_halt` detects *stability*, not correctness | P(correct \| halt) = 0.22; wrong attractors halt too |
-| No sparse causal manifold on ARC | zeroing the top-50 of 512 dims changes nothing, on all 40 puzzles |
+| Zeroing TRM's 50 most active latent dims, all 512 available | **no accuracy change on any of 40 puzzles** |
+| TRM accuracy from 1 recurrent step vs 16 steps | 10.0% vs 12.5% exact. One step does 96% of the work |
+| TRM: can it apply a rule to its own training grids but not the test grid | **24 of 40 puzzles.** Demos 33-100% exact, test 0% |
+| Does `q_halt` know when the answer is right | No. P(correct given halt) = 0.22 |
+| Putting the demos in context, cold start, 40 puzzles | **100% exact** by step 43k, including the two TRM never solved |
+| Same architecture, train on 30 puzzles, evaluate on 10 unseen | **0% exact at all 50 checkpoints**, 2k through 100k steps |
+| Cell-level nearest neighbour retrieval, best of 6 representations | ceiling of +0.10 cell accuracy over baseline. Never solved a grid |
+| CDFM V0 at 5k of 100k steps | 83.1% per-cell against 6% random. Pass@1 still 0 |
 
-All roads led to demo isolation. So: put the demos in context.
-
-**Phase 3 — in-context architecture (Mar 2026).** A bidirectional transformer over
-`[demos | test_in | THINK tokens | test_out]`. Cold-start on 40 puzzles reached **100% exact** —
-including the two puzzles TRM never cracked. Then the honest test: train on 30, evaluate on 10
-unseen. `held_exact = 0.0` at all 50 checkpoints from 2K to 100K steps, while training puzzles
-sat memorized at loss ~1e-5. The THINK bottleneck routes information correctly and learns
-puzzle-specific lookup tables, not transferable rules.
-
-**Phase 4 — representation experiments (Apr 2026).** Six experiments asking what information
-predicts a cell's transformation. Ruled out pixel-level and object-level basis operations,
-nearest-neighbour retrieval at any representation quality, MLP flow matching, and attention
-enrichment. Transport vectors *do* cluster by transformation type (silhouette 0.93) — the
-information is present; cell-level retrieval is the ceiling, pinned at ~+0.10 cell delta.
-
-**Phase 5 — CDFM (Apr 2026 – present).** Conditional Discrete Flow Matching. A denoiser that
-transports the test input toward the test output along a per-cell discrete bridge, conditioned
-on the demos, iterated to a fixed point with input injection. No rule is ever represented
-explicitly; the rule is the shape of the demo-conditioned score field.
+The 0% row and the 100% row sit next to each other on purpose. That gap is the whole problem.
 
 ---
 
-## Where things actually stand
+## The finding that reorganised the project
 
-V0 trained to **5,000 of 100,000 steps**, then stopped. At that checkpoint:
+TRM is a 7M parameter recurrent reasoner that scores 45% on ARC-AGI-1, which is remarkable for
+its size. I spent months trying to improve it and never beat it. So I stopped guessing and
+instrumented it instead.
 
-- per-*t* loss decreasing cleanly, 1.186 (*t*→0) to 0.069 (*t*→1) — the bridge is healthy
-- **cell accuracy 83.1%** against ~6% random — the model has learned grid structure
-- **pass@1 = 0/40** — and errors are *correlated*, which is what rule-induction failure looks
-  like. Per-cell loss is fighting rule learning.
-- the eval is handed the ground-truth output shape (`pass1_note: "gt_shape_given"`), so that
-  pass@1 is shape-assisted, not honest
+It turns out TRM never sees a demonstration.
 
-Two caveats a future reader should not miss:
+```
+  one training row = ONE grid, not a puzzle
 
-1. **Baselines A and B do not exist yet.** The spec (§8.4) says they must be built alongside V0,
-   not after, because without them any CDFM number is uninterpretable. They were not built. The
-   83.1% has nothing to sit against.
-2. **v1 is designed but not committed.** The first v1 draft was rejected — see below.
+  [ puzzle_emb : 16 tok ][ input grid : 900 tok ]     916 tokens, bidirectional
 
-The open question, stated plainly: *vanilla transformers don't solve ARC. What architectural
-mechanism would let a model induce composite rules from a few demos and apply them to new
-inputs?* Three directions have been ruled out with reasons. No replacement is committed.
-`docs/cdfm/where-stuck.md` is the live edge.
+              z_H   916 x D    slow state. answer and halt signal read from here
+              z_L   916 x D    fast state. input re-injected at every inner step
+
+              36 transformer passes per step  (H_cycles 3 x L_cycles 6 x L_layers 2)
+              up to 16 steps, so ~576 layer passes per inference
+
+  the demo pairs are OTHER ROWS in the batch.
+  they are never in the same context as the test grid.
+```
+
+So where does the rule live? In the puzzle embedding. Each augmented variant gets its own
+learned vector, trained at 100x the main learning rate, frozen at eval. That is fast
+memorisation of a task identifier, not induction of a rule from examples.
+
+Once you see that, the other measurements stop looking like separate bugs:
+
+**The recurrence is mostly idle.** Step 0 gives 0% exact, step 1 gives 10%, step 16 gives 12.5%.
+Fifteen extra steps, each costing 36 transformer passes, buy 2.5 points. There is no error signal
+between steps, so there is nothing for the loop to correct against.
+
+**There is no reasoning substrate.** I ranked all 512 latent dims by activity across the 16 steps
+and zeroed the top 50, patching `H_init` so even step 1 ran without them. Accuracy did not move on
+a single one of the 40 puzzles. The top 50 dims carry 17.4% of total activity and the remaining
+462 recompute the answer regardless. Whatever TRM is doing, it is not maintaining a compact
+reasoning state.
+
+**The halt head measures the wrong thing.** `q_halt` fires on stable answers, and wrong answers
+are just as stable as right ones. On one puzzle it rises exactly as accuracy falls, correlation
+-0.98.
+
+**The weights memorise grids, not rules.** For 24 of 40 puzzles the model solves the training
+grids it saw and scores 0% on the held-out grid of the same puzzle, same embedding, same rule. Ten
+of those sit at 100% on demos and 0% on test.
+
+Every one of these has the same root. The model is asked to apply a rule it was never shown.
+
+---
+
+## Putting the demos in context
+
+Obvious fix: feed the demos and the test input as one sequence and let attention do the work. I
+added latent THINK tokens so there was somewhere for intermediate computation to live.
+
+```
+  [ demo_1_in | demo_1_out | demo_2_in | demo_2_out | test_in | THINK x16 | test_out MASK ]
+                                                                  |
+                                            forced to read the demos by an auxiliary loss
+                                            that reconstructs a removed demo output
+```
+
+Cold start on 40 puzzles, no pretraining. Loss crossed the ln(10) uniform-prediction floor at step
+1k, hit 26.5% exact at 15k, 98.5% at 29k, and **100% at 43k**. Sequences up to 3260 tokens. It
+solved `0d3d703e` and `007bbfb7`, the two TRM never cracked. Demo isolation really was the
+bottleneck.
+
+Then I checked whether the THINK tokens were doing anything, and they were not. Removing them
+entirely scored **99.75%**, higher than keeping them at 97.75%. The output MASK was reading 35.1%
+of its attention straight from the demos and only 5.7% from THINK. The auxiliary loss forced THINK
+to read the demos, but nothing forced the answer to read from THINK, so it became a bypassed
+side channel.
+
+So I blocked the shortcut with an attention mask. MASK positions could not see demo positions at
+all. The only route was MASK to THINK to demos. Mechanically it worked: MASK-to-THINK attention
+jumped to 30.6%, MASK-to-demo pinned at exactly 0.0%, and zeroing THINK at inference now dropped
+accuracy off a cliff, which means it was genuinely load bearing. 77.5% exact at 30k steps and
+still climbing.
+
+Then the honest test. Train on 30 puzzles, evaluate on 10 the model had never seen.
+
+```
+  train_exact   1.0 from step 72k, loss ~1e-5      (memorised perfectly)
+  held_exact    0.0                                 (every checkpoint, 2k to 100k, 50 of them)
+  held_tok      0.37 to 0.40                        (flat. never improved. not even slowly)
+  canary        0d3d703e, a trivial colour swap     0.0 the entire run
+```
+
+The information pathway was measurably alive the whole time: MASK-to-THINK 20.6%, THINK-to-demo
+77.6% at step 100k. Information flowed exactly where I built it to flow, and none of what it
+carried transferred. The model learned 30 private lookup tables. Memorisation and generalisation
+turned out to be completely decoupled, which is a much less comfortable result than a low score
+would have been.
+
+---
+
+## What a cell-level representation can carry
+
+Before rebuilding, I wanted to know whether the failure was in the prediction mechanism or in how
+I was describing grid cells. Six experiments on 10 ARC-1 and 10 ARC-2 puzzles.
+
+Hand-built operation libraries first: 185 pixel-level ops, then 335 object-level ops, composed to
+depth 3. They solved 0 and 1 puzzle respectively. ARC rules are relational and these libraries
+cannot say "the red one moves next to the blue one".
+
+Then transport vectors. Describe each cell as a feature vector, define its transport as
+`z_out - z_in`, and predict a new cell's transport by finding its nearest neighbour among training
+cells. Two representations, 58-dim and a 29-dim object-aware one.
+
+The object-aware version clustered beautifully, silhouette 0.931. It also predicted slightly worse
+than the crude one. Better geometry, no better answers. A learned MLP velocity field instead of
+nearest neighbour changed nothing either, because it learned an almost linear field and collapsed
+onto the same predictions. Adding rounds of self-attention made ARC-1 monotonically worse, from
++0.033 down to +0.003, because the dot product is dominated by the 10-dim colour one-hot, so
+attention just clusters cells by colour. Background cells only ever attend to background cells,
+which is precisely the information flow I was hoping to create.
+
+Every route capped around +0.10 cell accuracy and not one solved a complete grid. The signal is
+present, the clusters prove that. Cell-level retrieval cannot use it, because ARC rules are
+written about objects and a cell has no way to express object identity or correspondence.
+
+---
+
+## CDFM, the current architecture
+
+Conditional Discrete Flow Matching. Instead of generating the output, transport the input into it.
+
+Put a bridge between the test input and the test output. Each cell independently sits at its
+source value with probability `1-t` and its target value with probability `t`, so at `t=0` you
+have the input and at `t=1` you have the output. Closed form, one line to sample. Train a
+denoiser to recover the clean output from a partially transported state, conditioned on the demos.
+
+```
+   t=0            t=0.3              t=0.7             t=1
+  x_in     partially transported grids                x_out
+   [][][]      [][]##[]         []####[]           ########
+   [][][]      []##[][]         ##[]####           ########
+
+  per cell:   source with prob (1-t),  target with prob t
+```
+
+Everything lives in one bidirectional sequence, about 8500 tokens for 3 demos at 32x32:
+
+```
+  <demo> d1_in <grid> d1_out  <demo> d2_in <grid> d2_out  <test> x_in <grid> x_t
+  '--------------------------------------------------------------'  '----'  '--'
+        conditioning, re-injected on every single iteration          fixed   moves
+```
+
+At inference it runs as a loop rather than a single pass:
+
+```
+     x_k , t_k
+        |
+        |  f_theta( x_k, demos, x_in, t_k )   predicts the clean endpoint
+        v
+     x1_hat
+        |
+        |  advance the bridge: cells still at source flip to x1_hat
+        |  with probability (t_k+1 - t_k) / (1 - t_k)
+        v
+     x_k+1 , t_k+1  ....  halt when the *acceleration* of change plateaus
+```
+
+Halting on acceleration rather than step size is deliberate. A model can keep flipping a few cells
+per iteration forever while its actual prediction has stopped moving, so step size stays
+stubbornly non-zero and never triggers. The rate of change settling is the better signal.
+
+No rule is represented anywhere in this. There is no rule vector, no slot, no extraction step. The
+rule is the shape of the demo-conditioned score field, and the model only ever has to act
+consistently with it.
+
+63,357,440 params. 12 layers, d=512, 8 heads, GeGLU, 2D RoPE inside each grid region, DiT-style
+AdaLN for time conditioning. Trained on RE-ARC generators.
+
+**Where V0 got to.** 5,000 steps of a planned 100,000, then stopped.
+
+```
+  per-t loss   1.186 ....................................... 0.069
+               t=0                                             t=1
+               (predict the output from the input alone)   (copy the answer)
+
+  cell accuracy   83.1%        against 6% for random guessing
+  pass@1          0 / 40
+```
+
+The loss curve is the right shape and the model has clearly learned grid structure. The 0% with
+83% per-cell is informative rather than disappointing: it means the errors are correlated. If they
+were independent pixel noise, small grids would occasionally come out right by luck, and they
+never do. When it gets the rule wrong it gets a whole object wrong, which is what a rule-induction
+failure is supposed to look like. Per-cell cross entropy is fighting rule learning.
+
+The bottleneck is specifically the `t` near 0 bucket, loss 1.186, roughly 0.30 probability on the
+correct token. That is the only regime where the model has to actually apply the rule. Every
+higher `t` is easier because the bridge state is already leaking the answer.
+
+Two things to know before trusting any number above. The eval is handed the ground-truth output
+shape, which the logs flag as `gt_shape_given`, so pass@1 is shape-assisted. And the two required
+baselines, a single-pass vanilla transformer and a noise-to-data masked diffusion model, were
+never built, so 83.1% has nothing to sit against.
+
+---
+
+## Where it stands
+
+The next architecture has to answer one question: what mechanism lets a model induce a composite
+rule from three demos and apply it somewhere new? Three answers are already ruled out and the
+reasoning is written up in `docs/cdfm/v1-design-space.md`.
+
+A fixed-slot rule state was the first draft and it was wrong. Rules do not decompose into 16
+slots and any fixed-shape rule object smuggles explicit rule extraction back in. Framing it as
+mirror descent was wrong too, because that literature's latent variable is a point on a
+low-dimensional simplex and ARC's is a program. The Schrödinger bridge framing was dropped because
+none of the machinery that would justify it, Sinkhorn or entropic OT or DDSBM, was ever used.
+
+What survives: demos should evolve on their own bridges rather than sitting as flat context,
+something should persist across iterations instead of recomputing from scratch, and the test grid
+should be an active query against the demos rather than a passive reader, since demos are given
+and the test is unknown and that asymmetry is the entire problem.
+
+The live idea is meet-in-the-middle. For a demo you have both endpoints, so run a trajectory from
+each and see where they intersect. For the test you only have one endpoint, so the model proposes
+a tentative output, runs a backward bridge from it and a forward bridge from the input, and gets
+scored on how badly the two fail to meet under the same dynamics that explain the demos. That is a
+consistency objective rather than a denoising one. It is not committed to yet.
+
+`docs/cdfm/where-stuck.md` is the current edge.
 
 ---
 
 ## Layout
 
 ```
-cdfm/          CDFM V0 — model, data pipeline, training loop (~1,900 lines)
-training/      TRM / SuRe training entry points (Hydra + torchrun)
+cdfm/          CDFM V0. model, data pipeline, training loop
+training/      TRM and SuRe training entry points, Hydra and torchrun
 models/        TRM, HRM, SuRe, transformer baseline
 analysis/
-  dynamics/        Sudoku/Maze interpretability probes (phase 1)
-  trm_diagnosis/   EXP 3–9 — the ARC diagnosis
-  in_context/      EXP C — the in-context / THINK-token line
-  representation/  EXP 1–6 — transport vectors, flow matching, attention
-  phase1/ phase2/  observation and intervention harnesses
-config/        Hydra configs   dataset/  builders   evaluators/  scorers
+  dynamics/          Sudoku and Maze interpretability probes
+  trm_diagnosis/     the ARC diagnosis, EXP 3 to 9
+  in_context/        the demos-in-context and THINK token line
+  representation/    transport vectors, flow matching, attention enrichment
+  phase1/ phase2/    observation and intervention harnesses
+config/        Hydra configs      dataset/  builders      evaluators/  scorers
 scripts/       run scripts and slurm submissions
-docs/          see below
-vendor/        pinned third-party repos (submodules)
+docs/          start at docs/README.md
+vendor/        pinned third-party repos, as submodules
 ```
 
-## Docs
-
-Start at [`docs/README.md`](docs/README.md). In brief:
-
-- [`docs/cdfm/`](docs/cdfm/) — the current architecture. `spec-v0.md` is the implementation
-  contract; `where-stuck.md` is the open question; `state-2026-04-25.md` is the resume point.
-- [`docs/results/`](docs/results/) — condensed per-experiment numbers, tables and citations.
-  The fastest way back into any single result.
-- [`docs/archive/`](docs/archive/) — superseded work, kept dated and labelled. Some of its
-  conclusions were later overturned; the archive README says which.
+`docs/cdfm/spec-v0.md` is the implementation contract, detailed enough to rebuild the model from.
+`docs/results/` has the condensed numbers for every experiment above. `docs/archive/` holds
+superseded work with a README naming which of its conclusions were later overturned.
 
 ## Setup
 
 ```bash
 pip install -r requirements.txt
-git submodule update --init --recursive      # third-party repos under vendor/
+git submodule update --init --recursive
 ```
 
-Datasets are not in the repo. ARC JSON goes in `kaggle/`, built datasets in `data/`, both
-ignored. See `docs/archive/2026-03-trm/09_datasets_and_evaluation.md` for the build commands.
+Datasets are not in the repo. ARC JSON goes in `kaggle/`, built datasets in `data/`.
+Build commands are in `docs/archive/2026-03-trm/09_datasets_and_evaluation.md`.
 
-## Running things
+## Running
 
 ```bash
-# CDFM V0
-bash cdfm/run_v0.sh                     # or: python -m cdfm.train --help
+bash cdfm/run_v0.sh                        # CDFM V0
+python -m cdfm.train --help                # options
 
-# TRM (4×H100, ~3 days for ARC-AGI-1)
 torchrun --nproc-per-node 4 training/pretrain_trm.py arch=trm \
     data_paths="[data/arc1concept-aug-1000]" arch.L_layers=2 \
     arch.H_cycles=3 arch.L_cycles=4 ema=True
 
-# any analysis experiment — always from the repository root
 python -u analysis/trm_diagnosis/exp6_demo_accuracy.py
 ```
 
@@ -136,8 +310,8 @@ Analysis scripts resolve imports against the repository root, so run them from t
 
 ## Credit
 
-TRM is [Jolicoeur-Martineau, 2025](https://arxiv.org/abs/2510.04871); this codebase descends
-from that work, which descends from [HRM](https://arxiv.org/abs/2506.21734). `vendor/` pins the
-third-party repos read or compared against — including
-[RE-ARC](https://github.com/michaelhodel/re-arc), which generates CDFM's training data, and
-[mdlARC](https://github.com/mvakde/mdlARC), the 75M-param baseline that reaches 44% for ~$0.67.
+TRM is [Jolicoeur-Martineau, 2025](https://arxiv.org/abs/2510.04871), which builds on
+[HRM](https://arxiv.org/abs/2506.21734). This codebase descends from that work. `vendor/` pins the
+repos I read or measured against, including [RE-ARC](https://github.com/michaelhodel/re-arc), which
+generates CDFM's training data, and [mdlARC](https://github.com/mvakde/mdlARC), a 75M parameter
+baseline that reaches 44% on ARC-AGI-1 for about $0.67 of compute.
