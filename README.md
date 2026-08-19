@@ -8,8 +8,11 @@ output. You never see it stated. You get three examples, then a fresh input, and
 produce the output exactly, every pixel. The transformation is closer to a small program than to
 a label, so the search space is combinatorial and three examples is almost nothing.
 
-This repo holds two attempts at it and the diagnostic work that connects them. The diagnosis is
-the part worth reading first, because it killed the first architecture and defined the second.
+![An ARC puzzle](docs/assets/arc_puzzle.png)
+
+*Puzzle `d2abd087`. Three demonstrations, input on the left, output in the middle, changed cells
+on the right. Every grey shape becomes red or blue. Work out the rule, then apply it to a fourth
+grid you have not seen.*
 
 ---
 
@@ -26,15 +29,20 @@ the part worth reading first, because it killed the first architecture and defin
 | Cell-level nearest neighbour retrieval, best of 6 representations | ceiling of +0.10 cell accuracy over baseline. Never solved a grid |
 | CDFM V0 at 5k of 100k steps | 83.1% per-cell against 6% random. Pass@1 still 0 |
 
-The 0% row and the 100% row sit next to each other on purpose. That gap is the whole problem.
 
 ---
 
-## The finding that reorganised the project
+## About TRM
 
-TRM is a 7M parameter recurrent reasoner that scores 45% on ARC-AGI-1, which is remarkable for
-its size. I spent months trying to improve it and never beat it. So I stopped guessing and
-instrumented it instead.
+TRM is a 7M parameter recurrent reasoner that scores 45% on ARC-AGI-1, which is great for
+its size. I spent months trying to improve it. So I
+instrumented it.
+
+<p align="center"><img src="docs/assets/trm_sudoku.gif" width="440" alt="TRM solving Sudoku"></p>
+
+*TRM working on a Sudoku, one recursion step per frame. Grey cells are the givens, green is
+correct, red is wrong, and the shading plus the small number in each cell is that cell's entropy.
+The header counts the outer and inner cycles. This is what the recursion looks like when it works.*
 
 It turns out TRM never sees a demonstration.
 
@@ -57,17 +65,28 @@ So where does the rule live? In the puzzle embedding. Each augmented variant get
 learned vector, trained at 100x the main learning rate, frozen at eval. That is fast
 memorisation of a task identifier, not induction of a rule from examples.
 
-Once you see that, the other measurements stop looking like separate bugs:
+Once you see that, the other measurements stop looking like bugs but instead a consequence of this:
 
 **The recurrence is mostly idle.** Step 0 gives 0% exact, step 1 gives 10%, step 16 gives 12.5%.
 Fifteen extra steps, each costing 36 transformer passes, buy 2.5 points. There is no error signal
 between steps, so there is nothing for the loop to correct against.
+
+![TRM ACT step curve](docs/assets/trm_step_curve.png)
+
+*Exact accuracy over the 16 adaptive computation steps, 40 ARC puzzles. It peaks at step 4 and is
+flat from there. The red line is per-token accuracy, equally flat.*
 
 **There is no reasoning substrate.** I ranked all 512 latent dims by activity across the 16 steps
 and zeroed the top 50, patching `H_init` so even step 1 ran without them. Accuracy did not move on
 a single one of the 40 puzzles. The top 50 dims carry 17.4% of total activity and the remaining
 462 recompute the answer regardless. Whatever TRM is doing, it is not maintaining a compact
 reasoning state.
+
+![Active dimension ablation](docs/assets/exp9_ablation.png)
+
+*Left: if there were a sparse manifold, the blue curve would shoot up and flatten. It barely
+beats the even split. Right: every puzzle keeps the outcome it had, solved or unsolved, with the
+50 most active dimensions zeroed out from step 1 onward.*
 
 **The halt head measures the wrong thing.** `q_halt` fires on stable answers, and wrong answers
 are just as stable as right ones. On one puzzle it rises exactly as accuracy falls, correlation
@@ -76,6 +95,12 @@ are just as stable as right ones. On one puzzle it rises exactly as accuracy fal
 **The weights memorise grids, not rules.** For 24 of 40 puzzles the model solves the training
 grids it saw and scores 0% on the held-out grid of the same puzzle, same embedding, same rule. Ten
 of those sit at 100% on demos and 0% on test.
+
+![Demo accuracy versus test accuracy](docs/assets/exp6_demo_vs_test.png)
+
+*Each column is one puzzle. Bars up are the grids the model trained on, bars down are the
+held-out grid of the same puzzle, using the same embedding and the same rule. Almost nothing
+points down.*
 
 Every one of these has the same root. The model is asked to apply a rule it was never shown.
 
@@ -93,10 +118,15 @@ added latent THINK tokens so there was somewhere for intermediate computation to
                                             that reconstructs a removed demo output
 ```
 
-Cold start on 40 puzzles, no pretraining. Loss crossed the ln(10) uniform-prediction floor at step
-1k, hit 26.5% exact at 15k, 98.5% at 29k, and **100% at 43k**. Sequences up to 3260 tokens. It
-solved `0d3d703e` and `007bbfb7`, the two TRM never cracked. Demo isolation really was the
-bottleneck.
+Cold start on 40 puzzles, no pretraining. Loss crossed the ln(10) uniform-prediction floor inside
+the first 1k steps, hit 21.3% exact at 15k, 89.6% at 29k, and **100% at 46k**. Sequences up to
+3260 tokens. It solved `0d3d703e` and `007bbfb7`, the two TRM never cracked. Demo isolation really
+was the bottleneck.
+
+![Cold start training curve](docs/assets/expC_coldstart.png)
+
+*Every one of the 40 puzzles, exactly right. Same puzzles at train and eval time under different
+colour permutations, so this is the ceiling of the setup rather than generalisation.*
 
 Then I checked whether the THINK tokens were doing anything, and they were not. Removing them
 entirely scored **99.75%**, higher than keeping them at 97.75%. The output MASK was reading 35.1%
@@ -110,14 +140,13 @@ jumped to 30.6%, MASK-to-demo pinned at exactly 0.0%, and zeroing THINK at infer
 accuracy off a cliff, which means it was genuinely load bearing. 77.5% exact at 30k steps and
 still climbing.
 
-Then the honest test. Train on 30 puzzles, evaluate on 10 the model had never seen.
+Then the test. Train on 30 puzzles, evaluate on 10 the model had never seen.
 
-```
-  train_exact   1.0 from step 72k, loss ~1e-5      (memorised perfectly)
-  held_exact    0.0                                 (every checkpoint, 2k to 100k, 50 of them)
-  held_tok      0.37 to 0.40                        (flat. never improved. not even slowly)
-  canary        0d3d703e, a trivial colour swap     0.0 the entire run
-```
+![Novel puzzle evaluation](docs/assets/expC_novel_eval.png)
+
+*Blue climbs to a perfect score and stays. Red never leaves the floor, not once in 50 checkpoints
+across 100k steps. The dashed line is per-token accuracy on the held-out puzzles, pinned between
+0.37 and 0.40 the whole way. Even the canary, `0d3d703e`, a trivial colour swap, stayed at zero.*
 
 The information pathway was measurably alive the whole time: MASK-to-THINK 20.6%, THINK-to-demo
 77.6% at step 100k. Information flowed exactly where I built it to flow, and none of what it
@@ -140,6 +169,11 @@ Then transport vectors. Describe each cell as a feature vector, define its trans
 `z_out - z_in`, and predict a new cell's transport by finding its nearest neighbour among training
 cells. Two representations, 58-dim and a 29-dim object-aware one.
 
+![Transport vectors in PCA space](docs/assets/transport_pca.png)
+
+*Transport vectors for one puzzle, one panel per demonstration. They separate cleanly by
+transformation type. The information is in there.*
+
 The object-aware version clustered beautifully, silhouette 0.931. It also predicted slightly worse
 than the crude one. Better geometry, no better answers. A learned MLP velocity field instead of
 nearest neighbour changed nothing either, because it learned an almost linear field and collapsed
@@ -147,6 +181,16 @@ onto the same predictions. Adding rounds of self-attention made ARC-1 monotonica
 +0.033 down to +0.003, because the dot product is dominated by the 10-dim colour one-hot, so
 attention just clusters cells by colour. Background cells only ever attend to background cells,
 which is precisely the information flow I was hoping to create.
+
+![MLP trajectories](docs/assets/mlp_trajectory.png)
+
+*The learned velocity field, traced in PCA space. Almost straight lines, which is why it lands on
+the same answers as plain nearest neighbour.*
+
+![Attention enrichment](docs/assets/attention_enrichment.png)
+
+*Cells after 0, 1, 2 and 3 rounds of self-attention. The clusters tighten by colour instead of
+mixing across objects, and accuracy falls as they do.*
 
 Every route capped around +0.10 cell accuracy and not one solved a complete grid. The signal is
 present, the clusters prove that. Cell-level retrieval cannot use it, because ARC rules are
@@ -192,7 +236,7 @@ At inference it runs as a loop rather than a single pass:
         |  advance the bridge: cells still at source flip to x1_hat
         |  with probability (t_k+1 - t_k) / (1 - t_k)
         v
-     x_k+1 , t_k+1  ....  halt when the *acceleration* of change plateaus
+     x_k+1 , t_k+1  ....  halt when the acceleration of change plateaus
 ```
 
 Halting on acceleration rather than step size is deliberate. A model can keep flipping a few cells
@@ -209,13 +253,15 @@ AdaLN for time conditioning. Trained on RE-ARC generators.
 **Where V0 got to.** 5,000 steps of a planned 100,000, then stopped.
 
 ```
-  per-t loss   1.186 ....................................... 0.069
-               t=0                                             t=1
-               (predict the output from the input alone)   (copy the answer)
-
   cell accuracy   83.1%        against 6% for random guessing
   pass@1          0 / 40
 ```
+
+![CDFM V0 training](docs/assets/cdfm_v0_training.png)
+
+*Left: the loss over the 5k steps that ran. Right: loss split by where the bridge sits. The right
+hand bars are easy because the state already carries most of the answer. The red bar on the left
+is the only place the model has to work out the rule, and it is the one that has not come down.*
 
 The loss curve is the right shape and the model has clearly learned grid structure. The 0% with
 83% per-cell is informative rather than disappointing: it means the errors are correlated. If they
