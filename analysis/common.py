@@ -4,8 +4,8 @@ import torch
 import numpy as np
 import matplotlib.pyplot as plt
 from models.recursive_reasoning.trm import TinyRecursiveReasoningModel_ACTV1
-from puzzle_dataset import PuzzleDataset, PuzzleDatasetConfig
-from pretrain_trm import PretrainConfig
+from training.puzzle_dataset import PuzzleDataset, PuzzleDatasetConfig
+from training.pretrain_trm import PretrainConfig
 
 
 class TRMAnalyzer:

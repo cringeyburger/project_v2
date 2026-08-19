@@ -1,0 +1,142 @@
+INTERNAL RESEARCH REPORT: TRM-SUDOKU DISSECTION Subject: Phenomenological and Mechanistic Divergence in Recursive Architectures (MLP vs. Self-Attention) Date: December 20, 2025 To: Architecture Design Team From: Analysis Team ("Thesis")
+1. Executive Summary
+
+This report synthesizes the findings of the 11-Experiment Master Protocol designed to dissect the operational mechanics of the Tiny Recursive Model (TRM) on Constraint Satisfaction Problems (Sudoku).
+
+Our investigation conclusively proves that while both TRM-MLP and TRM-Attn achieve convergence, they represent two distinct computational species. TRM-MLP functions as an Approximate Inference Engine (System 1: Intuition), utilizing global pattern matching and convex relaxation. TRM-Attn functions as an Algorithmic Search Engine (System 2: Reasoning), utilizing discrete error correction, non-monotonic backtracking, and latent state decoupling.
+2. Knowledge Evolution: The Epistemic Shift
+
+Before detailing individual experiments, it is crucial to outline how our understanding evolved over the course of the investigation.
+
+    Initial State (t=0): We assumed both models solved the puzzle by slowly refining a grid. We hypothesized the Attention model would be "better" simply due to parameter efficiency and inductive bias, but we lacked a mechanistic explanation.
+
+    Intermediate State (t=5): We discovered the "Pathological Initialization" of the Attention model (the "All 3s" collapse). We initially viewed this as a bug. Simultaneously, we observed the MLP was "smoother" and "faster."
+
+    Final State (t=11): We now understand that the "smoothness" of the MLP is a symptom of overfitting to the trajectory, rendering it fragile (chaotic under noise). Conversely, the "instability" of the Attention model is the signature of active reasoning (backtracking). The core mechanism of reasoning is identified as the Topological Decoupling of the Latent Reasoning Vector (zL​) from the Output Vector (zH​).
+
+3. Cluster 1: Dynamics (The Physics of Convergence)
+
+Goal: Characterize the temporal motion of the system through the solution manifold.
+Experiment 1: The Cinema of Logic (Visual Rollout)
+
+    Observation: TRM-MLP fades from a noisy grid to a solution. TRM-Attn initializes with a board full of "3s" (Mode Collapse), spikes to high entropy, erases sections to "0" (Empty), and refills them.
+
+    Insight: "Recurrence" in MLP is Refinement (Denoising). "Recurrence" in Attn is Derivation (Construction).
+
+Experiment 2: Constraint Energy Trace
+
+    Equation: E(yt​)=∑(Row Duplicates+Col Duplicates+Box Duplicates)
+
+    Result:
+
+        MLP: Monotonic descent (dE/dt≤0). It treats Sudoku as a convex optimization landscape.
+
+        Attn: High initial Energy (E≈140), followed by non-monotonic spikes (e.g., at t=63).
+
+    Interpretation: The spikes in Attn represent Backtracking. The model sacrifices local consistency (creating conflicts) to escape local minima.
+
+Experiment 3: Entropy Evolution ("The Fog of War")
+
+    Equation: H(pt​)=−∑pt​logpt​ (Shannon Entropy of Empty Cells).
+
+    Result:
+
+        MLP: Entropy drops monotonically. Confidence is correlated with completion.
+
+        Attn: Entropy spikes perfectly correlate with Energy spikes.
+
+    Interpretation: TRM-Attn possesses Metacognitive Awareness. When it encounters a conflict (Energy), it resets its confidence (Entropy) to explore new paths.
+
+Experiment 4: Convergence Velocity ("Brain Waves")
+
+    Equation: Vt​=∣∣zt+1​−zt​∣∣2​
+
+    Result: MLP shows damped oscillation (decay to 0). Attn shows massive velocity spikes during the "Erasure" phases.
+
+    Interpretation: Confirms that the output changes in Exp 1 are driven by violent structural shifts in the latent space, not just surface-level readout changes.
+
+Experiment 5: Lyapunov Stability (Noise Robustness)
+
+    Method: Inject ϵ∼N(0,0.1) at t=5. Measure divergence D(t)=∣∣zclean​−znoisy​∣∣2.
+
+    Result:
+
+        MLP: Divergence grows exponentially (Positive Lyapunov Exponent). The system is Chaotic/Unstable.
+
+        Attn: Divergence spikes then decays (Negative Lyapunov Exponent). The system is a Stable Attractor.
+
+    Crucial Conclusion: The MLP memorizes the path. The Attn learns the rules. If pushed off the path, Attn uses the rules to guide itself back; MLP gets lost.
+
+4. Cluster 2: Geometry (The Shape of Knowledge)
+
+Goal: Map the topological structure of the latent representations zL​ (Low-level/Reasoning) and zH​ (High-level/Output).
+Experiment 6: Dimensionality Collapse
+
+    Equation: Participation Ratio PR=(∑λ)2/∑(λ2).
+
+    Result:
+
+        MLP: Dimensionality collapses for both zL​ and zH​ simultaneously around t=20.
+
+        Attn: Exhibits Dimensionality Hysteresis. When zH​ attempts to collapse (converge), zL​ maintains high dimensionality (PR≈45) to sustain search options.
+
+    Interpretation: Robust reasoning requires Latent Decoupling. The "thinking" layer must remain expansive even when the "speaking" layer tries to conclude.
+
+Experiment 7: Phase Portrait (PCA Orbit)
+
+    Method: PCA on {zL​,zH​} trajectories projected to 2D.
+
+    Result:
+
+        MLP: Ballistic Trajectory. zL​ and zH​ move in lockstep (linear/curved path).
+
+        Attn: Orbital Trajectory. zH​ "parks" near the solution cluster, while zL​ performs a wide, chaotic loop (excursion) before returning to convergence.
+
+    Interpretation: This visualizes the "Ghost in the Machine." The loop in zL​ is the physical manifestation of the mental search process.
+
+5. Cluster 3: Anatomy (The Mechanism of Action)
+
+Goal: Pinpoint the source of information and decision-making logic.
+Experiment 8: The Hidden Knowledge (Linear Probe)
+
+    Method: Logistic Regression on zt​ to predict Ground Truth.
+
+    Result:
+
+        MLP: Probe Accuracy ≈ Readout Accuracy. No hidden insight.
+
+        Attn: Probe Accuracy ≫ Readout Accuracy.
+
+    Interpretation: The Attn model solves the problem in the subconscious (zL​) steps before it commits to writing the answer in the readout (y). This validates the "Subconscious Solver" hypothesis.
+
+Experiment 9: Saliency Map ("The X-Ray")
+
+    Equation: Mi,j​=∣∣∇xi,j​​Logittarget​∣∣2​
+
+    Result:
+
+        MLP: "Salt and Pepper" / Diffuse Cloud. The model looks at global texture/correlations.
+
+        Attn: Orthogonal Cross. The model attends strictly to the Row, Column, and Box of the target cell.
+
+    Interpretation: Mechanistic proof that TRM-Attn implements the explicit rules of Sudoku, while TRM-MLP implements statistical approximations.
+
+Experiment 11: ACT Calibration (Inhibition Reflex)
+
+    Method: Correlation of Halting Probability (qhalt​) vs. Entropy (H).
+
+    Result: Strong negative correlation. qhalt​ dips exactly when Entropy spikes.
+
+    Interpretation: The model possesses an Inhibition Reflex. Uncertainty (H) mechanically gates the halting signal (qhalt​), preventing premature termination during the backtracking phases.
+
+6. Summary for the Architecture Team
+
+The analysis phase is complete. We have extracted the following Design Principles for the next generation of Recursive Models:
+
+    Enforce Decoupling: The architecture must explicitly separate the "Reasoning Stream" (zL​) from the "Output Stream" (zH​). Penalize high correlations between them during intermediate steps to force orbital search.
+
+    Hard-Code the Inhibition: The behavior observed in Exp 11 (Entropy Gating) should be architectural, not emergent. Introduce a gate where Update(zH​) is blocked if Entropy(zL​) >τ.
+
+    Fix Initialization: The "All 3s" Mode Collapse (Exp 1) is efficient for breaking symmetry but inefficient for compute. Implement Learned Query Embeddings to provide a valid topological starting point for the graph.
+
+Final Verdict: TRM-Attn is the viable path forward for general reasoning. TRM-MLP is an efficient dead-end suitable only for fixed-distribution tasks.

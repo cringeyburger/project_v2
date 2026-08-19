@@ -1,0 +1,841 @@
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 976):
+  Set: all
+    accuracy: 0.4953
+    exact_accuracy: 0.0000
+    final_loss: 1.3547
+    lm_loss: 1.3547
+    q_halt_accuracy: 1.0000
+    q_halt_loss: 0.0002
+    refinement_delta: 1.7625
+    step_1_loss: 3.1172
+    steps: 16.0000
+    sys/gate_mean: 0.0002
+    sys/update_norm: 0.0006
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.0475
+  Set: sudoku/accuracy
+    0.4952932098765432
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 1000
+TRAIN
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 1952):
+  Set: all
+    accuracy: 0.5946
+    exact_accuracy: 0.0000
+    final_loss: 0.9650
+    lm_loss: 0.9650
+    q_halt_accuracy: 1.0000
+    q_halt_loss: 0.0000
+    refinement_delta: 2.8354
+    step_1_loss: 3.8004
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0009
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.0601
+  Set: sudoku/accuracy
+    0.5946349344135803
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 2000
+TRAIN
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 2928):
+  Set: all
+    accuracy: 0.6410
+    exact_accuracy: 0.0129
+    final_loss: 0.8392
+    lm_loss: 0.8392
+    q_halt_accuracy: 0.9871
+    q_halt_loss: 0.0822
+    refinement_delta: 3.4011
+    step_1_loss: 4.2403
+    steps: 16.0000
+    sys/gate_mean: 0.0002
+    sys/update_norm: 0.0023
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.1187
+  Set: sudoku/accuracy
+    0.6409625771604939
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 3000
+TRAIN
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 3904):
+  Set: all
+    accuracy: 0.6522
+    exact_accuracy: 0.0270
+    final_loss: 0.8533
+    lm_loss: 0.8533
+    q_halt_accuracy: 0.9887
+    q_halt_loss: 0.0496
+    refinement_delta: 3.5998
+    step_1_loss: 4.4531
+    steps: 16.0000
+    sys/gate_mean: 0.0002
+    sys/update_norm: 0.0031
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.1820
+  Set: sudoku/accuracy
+    0.6521580825617284
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 4000
+TRAIN
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 4880):
+  Set: all
+    accuracy: 0.6791
+    exact_accuracy: 0.0688
+    final_loss: 0.7357
+    lm_loss: 0.7357
+    q_halt_accuracy: 0.9832
+    q_halt_loss: 0.0481
+    refinement_delta: 3.9759
+    step_1_loss: 4.7116
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0021
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.1371
+  Set: sudoku/accuracy
+    0.6791425540123457
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 5000
+TRAIN
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 5856):
+  Set: all
+    accuracy: 0.6793
+    exact_accuracy: 0.0633
+    final_loss: 0.7215
+    lm_loss: 0.7215
+    q_halt_accuracy: 0.9705
+    q_halt_loss: 0.0858
+    refinement_delta: 4.1243
+    step_1_loss: 4.8458
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0018
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.1173
+  Set: sudoku/accuracy
+    0.6792896412037037
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 6000
+TRAIN
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 6832):
+  Set: all
+    accuracy: 0.6884
+    exact_accuracy: 0.1123
+    final_loss: 0.6963
+    lm_loss: 0.6963
+    q_halt_accuracy: 0.8969
+    q_halt_loss: 0.1647
+    refinement_delta: 4.2833
+    step_1_loss: 4.9796
+    steps: 16.0000
+    sys/gate_mean: 0.0000
+    sys/update_norm: 0.0013
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.1330
+  Set: sudoku/accuracy
+    0.6883704668209877
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 7000
+TRAIN
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 7808):
+  Set: all
+    accuracy: 0.6888
+    exact_accuracy: 0.1199
+    final_loss: 0.6958
+    lm_loss: 0.6958
+    q_halt_accuracy: 0.9828
+    q_halt_loss: 0.0547
+    refinement_delta: 4.2286
+    step_1_loss: 4.9244
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0019
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.1654
+  Set: sudoku/accuracy
+    0.6888069058641976
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 8000
+TRAIN
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 8784):
+  Set: all
+    accuracy: 0.6851
+    exact_accuracy: 0.0984
+    final_loss: 0.7055
+    lm_loss: 0.7055
+    q_halt_accuracy: 0.9857
+    q_halt_loss: 0.0491
+    refinement_delta: 4.1521
+    step_1_loss: 4.8576
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0023
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.1973
+  Set: sudoku/accuracy
+    0.6850501543209877
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 9000
+TRAIN
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 9760):
+  Set: all
+    accuracy: 0.6861
+    exact_accuracy: 0.1078
+    final_loss: 0.7038
+    lm_loss: 0.7038
+    q_halt_accuracy: 0.9918
+    q_halt_loss: 0.0349
+    refinement_delta: 4.2083
+    step_1_loss: 4.9121
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0017
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.1836
+  Set: sudoku/accuracy
+    0.686084587191358
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 10000
+TRAIN
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 10736):
+  Set: all
+    accuracy: 0.6895
+    exact_accuracy: 0.1281
+    final_loss: 0.7020
+    lm_loss: 0.7020
+    q_halt_accuracy: 0.9893
+    q_halt_loss: 0.0350
+    refinement_delta: 4.2270
+    step_1_loss: 4.9290
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0020
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.1941
+  Set: sudoku/accuracy
+    0.6895158179012346
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 11000
+TRAIN
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 11712):
+  Set: all
+    accuracy: 0.6944
+    exact_accuracy: 0.1213
+    final_loss: 0.6899
+    lm_loss: 0.6899
+    q_halt_accuracy: 0.9529
+    q_halt_loss: 0.0865
+    refinement_delta: 4.2226
+    step_1_loss: 4.9125
+    steps: 16.0000
+    sys/gate_mean: 0.0000
+    sys/update_norm: 0.0017
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.1980
+  Set: sudoku/accuracy
+    0.6944203317901234
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 12000
+TRAIN
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 12688):
+  Set: all
+    accuracy: 0.6976
+    exact_accuracy: 0.1520
+    final_loss: 0.6765
+    lm_loss: 0.6765
+    q_halt_accuracy: 0.9512
+    q_halt_loss: 0.0999
+    refinement_delta: 4.2166
+    step_1_loss: 4.8931
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0027
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.2383
+  Set: sudoku/accuracy
+    0.6976466049382716
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 13000
+TRAIN
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 13664):
+  Set: all
+    accuracy: 0.7023
+    exact_accuracy: 0.1551
+    final_loss: 0.6748
+    lm_loss: 0.6748
+    q_halt_accuracy: 0.9809
+    q_halt_loss: 0.0908
+    refinement_delta: 4.2100
+    step_1_loss: 4.8848
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0035
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.2832
+  Set: sudoku/accuracy
+    0.7022569444444444
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 14000
+TRAIN
+
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 14640):
+  Set: all
+    accuracy: 0.6999
+    exact_accuracy: 0.1676
+    final_loss: 0.6768
+    lm_loss: 0.6768
+    q_halt_accuracy: 0.8848
+    q_halt_loss: 0.1852
+    refinement_delta: 4.1504
+    step_1_loss: 4.8272
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0035
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.2969
+  Set: sudoku/accuracy
+    0.6998770254629629
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 15000
+TRAIN
+
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 15616):
+  Set: all
+    accuracy: 0.6965
+    exact_accuracy: 0.1549
+    final_loss: 0.6919
+    lm_loss: 0.6919
+    q_halt_accuracy: 0.9912
+    q_halt_loss: 0.0551
+    refinement_delta: 4.1044
+    step_1_loss: 4.7962
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0040
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.3148
+  Set: sudoku/accuracy
+    0.6965446566358025
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 16000
+TRAIN
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 16592):
+  Set: all
+    accuracy: 0.7009
+    exact_accuracy: 0.1662
+    final_loss: 0.6766
+    lm_loss: 0.6766
+    q_halt_accuracy: 0.8766
+    q_halt_loss: 0.1600
+    refinement_delta: 4.0961
+    step_1_loss: 4.7727
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0024
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.2496
+  Set: sudoku/accuracy
+    0.7008897569444444
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 17000
+TRAIN
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 17568):
+  Set: all
+    accuracy: 0.7112
+    exact_accuracy: 0.2006
+    final_loss: 0.6463
+    lm_loss: 0.6463
+    q_halt_accuracy: 0.7994
+    q_halt_loss: 0.5785
+    refinement_delta: 4.1560
+    step_1_loss: 4.8023
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0031
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.3020
+  Set: sudoku/accuracy
+    0.7112268518518519
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 18000
+TRAIN
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 18544):
+  Set: all
+    accuracy: 0.7064
+    exact_accuracy: 0.1846
+    final_loss: 0.6629
+    lm_loss: 0.6629
+    q_halt_accuracy: 0.8182
+    q_halt_loss: 0.2671
+    refinement_delta: 4.1573
+    step_1_loss: 4.8202
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0035
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.3305
+  Set: sudoku/accuracy
+    0.7063560956790124
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 19000
+TRAIN
+
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 19520):
+  Set: all
+    accuracy: 0.7119
+    exact_accuracy: 0.1996
+    final_loss: 0.6440
+    lm_loss: 0.6440
+    q_halt_accuracy: 0.8105
+    q_halt_loss: 0.3536
+    refinement_delta: 4.1757
+    step_1_loss: 4.8197
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0025
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.2828
+  Set: sudoku/accuracy
+    0.7118875385802469
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 20000
+TRAIN
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 20496):
+  Set: all
+    accuracy: 0.7130
+    exact_accuracy: 0.1979
+    final_loss: 0.6451
+    lm_loss: 0.6451
+    q_halt_accuracy: 0.8252
+    q_halt_loss: 0.2791
+    refinement_delta: 4.1749
+    step_1_loss: 4.8200
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0025
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.2773
+  Set: sudoku/accuracy
+    0.7130473572530864
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 21000
+TRAIN
+
+
+
+EVALUATE
+Processing batch 1: all
+  Completed inference in 16 steps
+Processing batch 2: all
+  Completed inference in 16 steps
+Processing batch 3: all
+  Completed inference in 16 steps
+Processing batch 4: all
+  Completed inference in 16 steps
+Processing batch 5: all
+  Completed inference in 16 steps
+Reached max_batches (5). Stopping evaluation.
+
+Running 1 evaluator(s)...
+Running evaluator 1/1: SudokuEvaluator
+  Completed SudokuEvaluator
+All evaluators completed!
+Evaluation Results (Step 21472):
+  Set: all
+    accuracy: 0.7099
+    exact_accuracy: 0.1873
+    final_loss: 0.6586
+    lm_loss: 0.6586
+    q_halt_accuracy: 0.8348
+    q_halt_loss: 0.2313
+    refinement_delta: 4.0550
+    step_1_loss: 4.7136
+    steps: 16.0000
+    sys/gate_mean: 0.0001
+    sys/update_norm: 0.0035
+    sys/update_ratio: 0.0000
+    sys/y_norm: 0.3070
+  Set: sudoku/accuracy
+    0.7099247685185185
+SAVE CHECKPOINT
+[Rank 0, World Size 1]: Epoch 22000
+TRAIN
+

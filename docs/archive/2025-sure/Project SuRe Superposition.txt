@@ -1,0 +1,139 @@
+# **Project SuRe: Superposition Reasoning**
+
+**Philosophy, Evolution, and Architecture**
+
+## **1. The Philosophy: The Efficiency of Subtraction**
+
+The SuRe project began with a single observation: **Current recursive reasoners (like TRM) are inefficient because they are Constructive.**
+
+* **The Constructive Paradigm (TRM):** The model starts with a bad guess (or noise) and tries to *build* the truth. To fix an error, it must destroy its current structure and rebuild. This is computationally expensive (Energy Spikes) and prone to instability.
+* **The Subtractive Paradigm (SuRe):** We proposed that reasoning should be like sculpting. We start with a block that contains *everything* (Superposition). To reason, we simply *remove* what is false.
+
+**The Core Motivation:** To create a "System 2" reasoner that combines the **Robustness of Search** (TRM-Attn) with the **Efficiency of Filtering** (SuRe).
+
+---
+
+## **2. The Genealogy of Failure (v1 – v9)**
+
+*To recreate SuRe, you must understand what NOT to build.*
+
+We spent four phases trying to implement this philosophy. Each failed due to a specific mathematical misunderstanding of high-dimensional space.
+
+### **Phase 1: The Probabilistic Fallacy (v1–v2)**
+
+* **Hypothesis:** Uncertainty should be represented by probability distributions (Logits).
+* **Mechanism:** Latent state  was a tensor of normalized probabilities.
+* **The Failure (Signal Collapse):**
+* In high-dimensional vector space, the average of orthogonal vectors is near-zero.
+* When the model was uncertain (), the vector magnitude collapsed to .
+* **Result:** To the Transformer, "Uncertainty" looked like "Silence." The model stopped processing signal.
+
+
+
+### **Phase 2: The Additive Fallacy (v3–v5)**
+
+* **Hypothesis:** Reasoning is the accumulation of evidence.
+* **Mechanism:** Additive updates: .
+* **The Failure (The Erasure Tax):**
+* Sudoku is a subtractive game (Remove "5" from the candidates).
+* In an additive system, to remove "5", the model must generate the exact inverse vector .
+* **Result:** It is computationally hard for a neural net to learn precise vector subtraction. TRM (which overwrites state) beat these models easily.
+
+
+
+### **Phase 3: The Kinematic Fallacy (v9)**
+
+* **Hypothesis:** Reasoning is a physical trajectory. We can use Momentum to smooth it.
+* **Mechanism:** . (Velocity/Inertia).
+* **The Failure (The Inertia Trap):**
+* Reasoning often requires sharp turns (Backtracking: "Wait, this path is wrong!").
+* Momentum resists sharp turns. The model would "overshoot" the solution or refuse to correct errors because the momentum vector was too heavy.
+* **Result:** The "1.7 Loss Floor." The model smoothed out the noise but also smoothed out the necessary logic spikes.
+
+
+
+---
+
+## **3. The Empirical Pivot: Dissecting TRM**
+
+*The turning point occurred when we stopped engineering and started dissecting the baseline (TRM).*
+
+We ran an 11-experiment protocol that revealed the true mechanics of recursive reasoning.
+
+### **Discovery A: The "Ghost in the Machine" (Latent Decoupling)**
+
+In Experiment 6 (Dimensionality), we found that the robust TRM-Attn model does **not** collapse its reasoning state.
+
+* **The Phenomenon:** When the Answer State () converged to a solution, the Reasoning State () stayed high-dimensional.
+* **The Meaning:** The model maintains a "Ghost State" that holds alternative possibilities. This allows it to realize "I am wrong" and backtrack.
+* **The Lesson:** **You must architecturally separate Thinking () from Answering ().** If you force them into one vector, you kill the Ghost.
+
+### **Discovery B: The "Destructive Reset"**
+
+In Experiment 1 & 2 (Dynamics), we saw TRM-Attn "wipe" the board when it found a conflict.
+
+* **The Mechanism:** .
+* **The Cost:** This destroys information. The model loses the history of *why* it rejected 5.
+* **The Lesson:** We need **Gating**, not Resetting. We want to *mask* 5, not delete the cell.
+
+---
+
+## **4. The Final Specification: SuRe v10**
+
+*How to build the system that works.*
+
+Based on the failures of v1-v9 and the insights from TRM, SuRe v10 is defined by three specific components.
+
+### **Component 1: The Marble Block Initialization**
+
+**Concept:** Start with "Everything," so you never have to "Add."
+**Implementation:**
+Instead of initializing empty cells with `0` or random noise, initialize them with the **Superposition Vector**:
+
+
+* **Why:** This vector has high magnitude (fixes Phase 1 failure) and contains all valid digits unbiasedly. The model immediately occupies the valid manifold.
+
+### **Component 2: Dual-Stream Decoupling**
+
+**Concept:** Protect the "Ghost" from the "Answer."
+**Implementation:**
+Maintain two independent state tensors:
+
+1. **The Ghost ():** The Reasoning Stream.
+* **Physics:** Additive / Residual.
+* **Role:** Exploration. It stays high-dimensional. It tracks constraints ().
+* **Update:** .
+
+
+2. **The Answer ():** The Probability Stream.
+* **Physics:** Subtractive / Gated.
+* **Role:** Exploitation. It collapses to the solution.
+* **Update:** See below.
+
+
+
+### **Component 3: The Subtractive Gate**
+
+**Concept:** Efficient Pruning without Erasure.
+**Implementation:**
+The Ghost predicts a mask to apply to the Answer.
+
+
+* **Why:** This fixes the "Erasure Tax" (Phase 2). The model doesn't need to subtract a vector; it just needs to close a gate (). It fixes the "Destructive Reset" (TRM) because the Ghost retains the history of the conflict even if  is pruned.
+
+---
+
+## **5. Summary for Recreation**
+
+To recreate SuRe v10, you do not need Momentum, Logits, or Physics engines. You need:
+
+1. **Input:** A dense vector sum of all candidate tokens.
+2. **Body:** A Transformer that updates a "Ghost" vector .
+3. **Head:** A Gating Layer that uses  to multiply (mask) an "Answer" vector .
+
+This architecture mathematically guarantees:
+
+* **Monotonic Convergence** of the Answer (via gating).
+* **Non-Monotonic Search** of the Reasoning (via the independent Ghost).
+
+This is the state of the art.

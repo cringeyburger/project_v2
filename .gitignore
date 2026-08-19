@@ -5,10 +5,7 @@
 # =====================================================
 # EXTERNAL REPOS / SUBMODULES (Ignore entirely)
 # =====================================================
-autoresearch/
-coconut/
-pareto_arc/
-super/
+# (vendored repos are git submodules under vendor/ — see .gitmodules)
 
 # Python
 __pycache__/
@@ -99,11 +96,6 @@ analysis/results/
 # =====================================================
 # GENERATED IMAGES & PLOTS
 # =====================================================
-*.png
-*.gif
-*.jpg
-*.jpeg
-*.svg
 figures/
 plots/
 
@@ -133,7 +125,19 @@ MANIFEST
 *.local.json
 .settings.local.*
 
-.claude
-coconut/
 
-*.json
+# =====================================================
+# CLAUDE CODE (local machine state only)
+# =====================================================
+.claude/settings.local.json
+
+# =====================================================
+# GENERATED PLOTS (scoped — docs/ figures are tracked)
+# =====================================================
+analysis/results/
+analysis_results/
+
+# =====================================================
+# LOCAL DATASET MIRRORS
+# =====================================================
+kaggle/

@@ -1,168 +1,143 @@
-# Less is More: Recursive Reasoning with Tiny Networks
+# arc-rule-induction
 
-This is the codebase for the paper: "Less is More: Recursive Reasoning with Tiny Networks". TRM is a recursive reasoning approach that achieves amazing scores of 45% on ARC-AGI-1 and 8% on ARC-AGI-2 using a tiny 7M parameters neural network.
+Few-shot rule induction on ARC-AGI: diagnosing recursive reasoners, and a discrete
+flow-matching alternative.
 
-[Paper](https://arxiv.org/abs/2510.04871)
+Given a handful of demonstration `(input grid, output grid)` pairs, predict the test output
+for a new test input — exactly, pixel for pixel. The hidden transformation is a *program*,
+given only through examples. This repository is the record of two attempts at that problem
+and the diagnostic work connecting them.
 
-### Motivation
+**Status:** active research, mid-stream. The current architecture (CDFM) has one V0 trained to
+5,000 of 100,000 steps. Nothing here is a finished result.
 
-Tiny Recursion Model (TRM) is a recursive reasoning model that achieves amazing scores of 45% on ARC-AGI-1 and 8% on ARC-AGI-2 with a tiny 7M parameters neural network. The idea that one must rely on massive foundational models trained for millions of dollars by some big corporation in order to achieve success on hard tasks is a trap. Currently, there is too much focus on exploiting LLMs rather than devising and expanding new lines of direction. With recursive reasoning, it turns out that “less is more”: you don’t always need to crank up model size in order for a model to reason and solve hard problems. A tiny model pretrained from scratch, recursing on itself and updating its answers over time, can achieve a lot without breaking the bank.
+---
 
-This work came to be after I learned about the recent innovative Hierarchical Reasoning Model (HRM). I was amazed that an approach using small models could do so well on hard tasks like the ARC-AGI competition (reaching 40% accuracy when normally only Large Language Models could compete). But I kept thinking that it is too complicated, relying too much on biological arguments about the human brain, and that this recursive reasoning process could be greatly simplified and improved. Tiny Recursion Model (TRM) simplifies recursive reasoning to its core essence, which ultimately has nothing to do with the human brain, does not require any mathematical (fixed-point) theorem, nor any hierarchy.
+## The short version
 
-### How TRM works
+**Phase 1 — TRM and SuRe (Oct 2025 – Mar 2026).** Started from TRM, a 7M-parameter tied-weight
+recurrent reasoner (45% ARC-AGI-1, 8% ARC-AGI-2), and tried to improve it. Nine SuRe variants,
+all of which converged faster than TRM early and then plateaued below it. None ever won.
 
-<p align="center">
-  <img src="https://AlexiaJM.github.io/assets/images/TRM_fig.png" alt="TRM"  style="width: 30%;">
-</p>
+**Phase 2 — diagnosis (Mar 2026).** Rather than keep guessing, instrumented TRM directly. The
+finding that reframed the project: **TRM does no in-context learning.** Each batch row is one
+grid; demos are never in context; the puzzle embedding *is* the rule storage. Consequences,
+measured:
 
-Tiny Recursion Model (TRM) recursively improves its predicted answer y with a tiny network. It starts with the embedded input question x and initial embedded answer y and latent z. For up to K improvements steps, it tries to improve its answer y. It does so by i) recursively updating n times its latent z given the question x, current answer y, and current latent z (recursive reasoning), and then ii) updating its answer y given the current answer y and current latent z. This recursive process allows the model to progressively improve its answer (potentially addressing any errors from its previous answer) in an extremely parameter-efficient manner while minimizing overfitting.
+| finding | evidence |
+|---|---|
+| One ACT step does ~96% of the work | step 1 = 10% exact, step 16 = 12.5% |
+| Weight generalization is the bottleneck, not embedding capacity | 24/40 puzzles: demos 33–100% exact, test 0% |
+| `q_halt` detects *stability*, not correctness | P(correct \| halt) = 0.22; wrong attractors halt too |
+| No sparse causal manifold on ARC | zeroing the top-50 of 512 dims changes nothing, on all 40 puzzles |
 
-### Requirements
+All roads led to demo isolation. So: put the demos in context.
 
-- Python 3.10 (or similar)
-- Cuda 12.6.0 (or similar)
+**Phase 3 — in-context architecture (Mar 2026).** A bidirectional transformer over
+`[demos | test_in | THINK tokens | test_out]`. Cold-start on 40 puzzles reached **100% exact** —
+including the two puzzles TRM never cracked. Then the honest test: train on 30, evaluate on 10
+unseen. `held_exact = 0.0` at all 50 checkpoints from 2K to 100K steps, while training puzzles
+sat memorized at loss ~1e-5. The THINK bottleneck routes information correctly and learns
+puzzle-specific lookup tables, not transferable rules.
+
+**Phase 4 — representation experiments (Apr 2026).** Six experiments asking what information
+predicts a cell's transformation. Ruled out pixel-level and object-level basis operations,
+nearest-neighbour retrieval at any representation quality, MLP flow matching, and attention
+enrichment. Transport vectors *do* cluster by transformation type (silhouette 0.93) — the
+information is present; cell-level retrieval is the ceiling, pinned at ~+0.10 cell delta.
+
+**Phase 5 — CDFM (Apr 2026 – present).** Conditional Discrete Flow Matching. A denoiser that
+transports the test input toward the test output along a per-cell discrete bridge, conditioned
+on the demos, iterated to a fixed point with input injection. No rule is ever represented
+explicitly; the rule is the shape of the demo-conditioned score field.
+
+---
+
+## Where things actually stand
+
+V0 trained to **5,000 of 100,000 steps**, then stopped. At that checkpoint:
+
+- per-*t* loss decreasing cleanly, 1.186 (*t*→0) to 0.069 (*t*→1) — the bridge is healthy
+- **cell accuracy 83.1%** against ~6% random — the model has learned grid structure
+- **pass@1 = 0/40** — and errors are *correlated*, which is what rule-induction failure looks
+  like. Per-cell loss is fighting rule learning.
+- the eval is handed the ground-truth output shape (`pass1_note: "gt_shape_given"`), so that
+  pass@1 is shape-assisted, not honest
+
+Two caveats a future reader should not miss:
+
+1. **Baselines A and B do not exist yet.** The spec (§8.4) says they must be built alongside V0,
+   not after, because without them any CDFM number is uninterpretable. They were not built. The
+   83.1% has nothing to sit against.
+2. **v1 is designed but not committed.** The first v1 draft was rejected — see below.
+
+The open question, stated plainly: *vanilla transformers don't solve ARC. What architectural
+mechanism would let a model induce composite rules from a few demos and apply them to new
+inputs?* Three directions have been ruled out with reasons. No replacement is committed.
+`docs/cdfm/where-stuck.md` is the live edge.
+
+---
+
+## Layout
+
+```
+cdfm/          CDFM V0 — model, data pipeline, training loop (~1,900 lines)
+training/      TRM / SuRe training entry points (Hydra + torchrun)
+models/        TRM, HRM, SuRe, transformer baseline
+analysis/
+  dynamics/        Sudoku/Maze interpretability probes (phase 1)
+  trm_diagnosis/   EXP 3–9 — the ARC diagnosis
+  in_context/      EXP C — the in-context / THINK-token line
+  representation/  EXP 1–6 — transport vectors, flow matching, attention
+  phase1/ phase2/  observation and intervention harnesses
+config/        Hydra configs   dataset/  builders   evaluators/  scorers
+scripts/       run scripts and slurm submissions
+docs/          see below
+vendor/        pinned third-party repos (submodules)
+```
+
+## Docs
+
+Start at [`docs/README.md`](docs/README.md). In brief:
+
+- [`docs/cdfm/`](docs/cdfm/) — the current architecture. `spec-v0.md` is the implementation
+  contract; `where-stuck.md` is the open question; `state-2026-04-25.md` is the resume point.
+- [`docs/results/`](docs/results/) — condensed per-experiment numbers, tables and citations.
+  The fastest way back into any single result.
+- [`docs/archive/`](docs/archive/) — superseded work, kept dated and labelled. Some of its
+  conclusions were later overturned; the archive README says which.
+
+## Setup
 
 ```bash
-pip install --upgrade pip wheel setuptools
-pip install --pre --upgrade torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu126 # install torch based on your cuda version
-pip install -r requirements.txt # install requirements
-pip install --no-cache-dir --no-build-isolation adam-atan2 
-wandb login YOUR-LOGIN # login if you want the logger to sync results to your Weights & Biases (https://wandb.ai/)
+pip install -r requirements.txt
+git submodule update --init --recursive      # third-party repos under vendor/
 ```
 
-### Dataset Preparation
+Datasets are not in the repo. ARC JSON goes in `kaggle/`, built datasets in `data/`, both
+ignored. See `docs/archive/2026-03-trm/09_datasets_and_evaluation.md` for the build commands.
+
+## Running things
 
 ```bash
-# ARC-AGI-1
-python -m dataset.build_arc_dataset \
-  --input-file-prefix kaggle/combined/arc-agi \
-  --output-dir data/arc1concept-aug-1000 \
-  --subsets training evaluation concept \
-  --test-set-name evaluation
+# CDFM V0
+bash cdfm/run_v0.sh                     # or: python -m cdfm.train --help
 
-# ARC-AGI-2
-python -m dataset.build_arc_dataset \
-  --input-file-prefix kaggle/combined/arc-agi \
-  --output-dir data/arc2concept-aug-1000 \
-  --subsets training2 evaluation2 concept \
-  --test-set-name evaluation2
+# TRM (4×H100, ~3 days for ARC-AGI-1)
+torchrun --nproc-per-node 4 training/pretrain_trm.py arch=trm \
+    data_paths="[data/arc1concept-aug-1000]" arch.L_layers=2 \
+    arch.H_cycles=3 arch.L_cycles=4 ema=True
 
-## Note: You cannot train on both ARC-AGI-1 and ARC-AGI-2 and evaluate them both because ARC-AGI-2 training data contains some ARC-AGI-1 eval data
-
-# Sudoku-Extreme
-python dataset/build_sudoku_dataset.py --output-dir data/sudoku-extreme-1k-aug-1000  --subsample-size 1000 --num-aug 1000  # 1000 examples, 1000 augments
-
-# Maze-Hard
-python dataset/build_maze_dataset.py # 1000 examples, 8 augments
+# any analysis experiment — always from the repository root
+python -u analysis/trm_diagnosis/exp6_demo_accuracy.py
 ```
 
-## Experiments
+Analysis scripts resolve imports against the repository root, so run them from there.
 
-### ARC-AGI-1 (assuming 4 H-100 GPUs)
+## Credit
 
-```bash
-run_name="pretrain_att_arc1concept_4"
-torchrun --nproc-per-node 4 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 --nnodes=1 pretrain.py \
-arch=trm \
-data_paths="[data/arc1concept-aug-1000]" \
-arch.L_layers=2 \
-arch.H_cycles=3 arch.L_cycles=4 \
-+run_name=${run_name} ema=True
-
-```
-
-*Runtime:* ~3 days
-
-### ARC-AGI-2 (assuming 4 H-100 GPUs)
-
-```bash
-run_name="pretrain_att_arc2concept_4"
-torchrun --nproc-per-node 4 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 --nnodes=1 pretrain.py \
-arch=trm \
-data_paths="[data/arc2concept-aug-1000]" \
-arch.L_layers=2 \
-arch.H_cycles=3 arch.L_cycles=4 \
-+run_name=${run_name} ema=True
-
-```
-
-*Runtime:* ~3 days
-
-### Sudoku-Extreme (assuming 1 L40S GPU)
-
-```bash
-run_name="pretrain_mlp_t_sudoku"
-python pretrain.py \
-arch=trm \
-data_paths="[data/sudoku-extreme-1k-aug-1000]" \
-evaluators="[]" \
-epochs=50000 eval_interval=5000 \
-lr=1e-4 puzzle_emb_lr=1e-4 weight_decay=1.0 puzzle_emb_weight_decay=1.0 \
-arch.mlp_t=True arch.pos_encodings=none \
-arch.L_layers=2 \
-arch.H_cycles=3 arch.L_cycles=6 \
-+run_name=${run_name} ema=True
-
-run_name="pretrain_att_sudoku"
-python pretrain.py \
-arch=trm \
-data_paths="[data/sudoku-extreme-1k-aug-1000]" \
-evaluators="[]" \
-epochs=50000 eval_interval=5000 \
-lr=1e-4 puzzle_emb_lr=1e-4 weight_decay=1.0 puzzle_emb_weight_decay=1.0 \
-arch.L_layers=2 \
-arch.H_cycles=3 arch.L_cycles=6 \
-+run_name=${run_name} ema=True
-```
-
-*Runtime:* < 36 hours
-
-### Maze-Hard (assuming 4 L40S GPUs)
-
-```bash
-run_name="pretrain_att_maze30x30"
-torchrun --nproc-per-node 4 --rdzv_backend=c10d --rdzv_endpoint=localhost:0 --nnodes=1 pretrain.py \
-arch=trm \
-data_paths="[data/maze-30x30-hard-1k]" \
-evaluators="[]" \
-epochs=50000 eval_interval=5000 \
-lr=1e-4 puzzle_emb_lr=1e-4 weight_decay=1.0 puzzle_emb_weight_decay=1.0 \
-arch.L_layers=2 \
-arch.H_cycles=3 arch.L_cycles=4 \
-+run_name=${run_name} ema=True
-```
-
-*Runtime:* < 24 hours
-
-## Reference
-
-If you find our work useful, please consider citing:
-
-```bibtex
-@misc{jolicoeurmartineau2025morerecursivereasoningtiny,
-      title={Less is More: Recursive Reasoning with Tiny Networks}, 
-      author={Alexia Jolicoeur-Martineau},
-      year={2025},
-      eprint={2510.04871},
-      archivePrefix={arXiv},
-      primaryClass={cs.LG},
-      url={https://arxiv.org/abs/2510.04871}, 
-}
-```
-
-and the Hierarchical Reasoning Model (HRM):
-
-```bibtex
-@misc{wang2025hierarchicalreasoningmodel,
-      title={Hierarchical Reasoning Model}, 
-      author={Guan Wang and Jin Li and Yuhao Sun and Xing Chen and Changling Liu and Yue Wu and Meng Lu and Sen Song and Yasin Abbasi Yadkori},
-      year={2025},
-      eprint={2506.21734},
-      archivePrefix={arXiv},
-      primaryClass={cs.AI},
-      url={https://arxiv.org/abs/2506.21734}, 
-}
-```
-
-This code is based on the Hierarchical Reasoning Model [code](https://github.com/sapientinc/HRM) and the Hierarchical Reasoning Model Analysis [code](https://github.com/arcprize/hierarchical-reasoning-model-analysis).
+TRM is [Jolicoeur-Martineau, 2025](https://arxiv.org/abs/2510.04871); this codebase descends
+from that work, which descends from [HRM](https://arxiv.org/abs/2506.21734). `vendor/` pins the
+third-party repos read or compared against — including
+[RE-ARC](https://github.com/michaelhodel/re-arc), which generates CDFM's training data, and
+[mdlARC](https://github.com/mvakde/mdlARC), the 75M-param baseline that reaches 44% for ~$0.67.

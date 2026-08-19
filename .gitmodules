@@ -1,0 +1,18 @@
+[submodule "vendor/coconut"]
+	path = vendor/coconut
+	url = https://github.com/cringeyburger/coconut.git
+[submodule "vendor/super"]
+	path = vendor/super
+	url = https://github.com/cringeyburger/reasoning-by-superposition.git
+[submodule "vendor/pareto_arc"]
+	path = vendor/pareto_arc
+	url = https://github.com/mvakde/mdlARC.git
+[submodule "vendor/autoresearch"]
+	path = vendor/autoresearch
+	url = https://github.com/karpathy/autoresearch.git
+[submodule "vendor/jerber"]
+	path = vendor/jerber
+	url = https://github.com/jerber/arc_agi.git
+[submodule "vendor/re-arc"]
+	path = vendor/re-arc
+	url = https://github.com/michaelhodel/re-arc.git
